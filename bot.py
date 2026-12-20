@@ -28,7 +28,12 @@ REQUIRED_MINING_ADS = 2          # 2 ads required before starting mining
 MINING_AD_WINDOW_SEC = 3600      # Ad unlock valid for 1 hour
 AD_GAP_TIMER_SEC = 10            # 10s timer between Ad 1 and Ad 2
 ADS_PER_SLOT_PER_HOUR = 5        # 5 chances per slot per user per hour
-REQUIRED_REFERRAL_TASKS = 1      # Referred user must complete this many tasks to count as verified
+
+# Referral verification (EITHER condition unlocks verified referral)
+REF_VERIFY_MININGS = 2           # At least 2 completed mining cycles
+REF_VERIFY_ADS = 10              # OR at least 10 watched ads
+REF_VERIFY_REQUIRE_BOTH = False  # False = OR (easier for users), True = AND (stricter)
+
 COIN_TO_INR_RATE = 100           # 100 coins = ₹1 (1000 coins = ₹10)
 
 AD_SLOTS = [
@@ -131,6 +136,7 @@ def get_user(user_id, name="", username="", referred_by=None):
             "total_exchanged": 0,
             "refers_count": 0,
             "pending_refers_count": 0,
+            "completed_minings_count": 0,
             "completed_tasks_count": 0,
             "ads_watched_total": 0,
             "ad_slot_counts": {},
@@ -156,19 +162,33 @@ def get_user(user_id, name="", username="", referred_by=None):
     return user
 
 
+def referral_condition_query():
+    mine_ok = {"completed_minings_count": {"$gte": REF_VERIFY_MININGS}}
+    ads_ok = {"ads_watched_total": {"$gte": REF_VERIFY_ADS}}
+    return {"$and": [mine_ok, ads_ok]} if REF_VERIFY_REQUIRE_BOTH else {"$or": [mine_ok, ads_ok]}
+
+
 def try_verify_referral(uid: int, cfg: dict):
-    """Anti-scam atomic check: pays referrer ONLY after referred user completes required tasks."""
+    """Atomic anti-scam referral verifier: OR (default) or AND on mining + ads."""
     fresh = users_col.find_one({"_id": uid})
-    if not fresh:
+    if not fresh or fresh.get("refer_paid"):
         return
     referrer_id = fresh.get("referred_by")
-    if not referrer_id or referrer_id == uid or fresh.get("refer_paid"):
+    if not referrer_id or referrer_id == uid:
         return
-    if int(fresh.get("completed_tasks_count", 0) or 0) < REQUIRED_REFERRAL_TASKS:
+
+    mine_done = int(fresh.get("completed_minings_count", 0) or 0)
+    ads_done = int(fresh.get("ads_watched_total", 0) or 0)
+    cond_met = (
+        (mine_done >= REF_VERIFY_MININGS and ads_done >= REF_VERIFY_ADS)
+        if REF_VERIFY_REQUIRE_BOTH
+        else (mine_done >= REF_VERIFY_MININGS or ads_done >= REF_VERIFY_ADS)
+    )
+    if not cond_met:
         return
 
     claimed = users_col.find_one_and_update(
-        {"_id": uid, "refer_paid": False, "completed_tasks_count": {"$gte": REQUIRED_REFERRAL_TASKS}},
+        {"_id": uid, "refer_paid": False, **referral_condition_query()},
         {"$set": {"refer_paid": True}},
     )
     if not claimed:
@@ -177,14 +197,12 @@ def try_verify_referral(uid: int, cfg: dict):
     rb = int(cfg["refer_reward"])
     users_col.update_one(
         {"_id": referrer_id},
-        {
-            "$inc": {"balance": rb, "total_earned": rb, "refers_count": 1, "pending_refers_count": -1},
-        },
+        {"$inc": {"balance": rb, "total_earned": rb, "refers_count": 1, "pending_refers_count": -1}},
     )
     try:
         bot.send_message(
             referrer_id,
-            f"🎉 **Verified Referral!** Your invited user completed the required task(s). **+{rb} coins** credited!",
+            f"🎉 **Verified Referral!** Your friend completed the mining/ad goal. **+{rb} coins** added!",
             parse_mode="Markdown",
         )
     except Exception:
@@ -309,7 +327,7 @@ def home_text(name: str, user: dict) -> str:
         f"Welcome to your personal reward hub.\n\n"
         f"⛏️ **Mining:** 1-hour in-bot cycle with live status bar.\n"
         f"📺 **Watch Ads:** 5 chances per slot every hour (per user).\n"
-        f"🎯 **Tasks:** Complete partner tasks (also verifies referrals).\n"
+        f"🎯 **Tasks:** Complete partner campaigns for bonuses.\n"
         f"📅 **Daily Streak:** Day 1 → Day 7 cycle, then auto-reset.\n"
         f"👥 **Refer & Earn:** Share your unique code `{user['ref_code']}`.\n"
         f"💰 **Wallet:** View rates, exchange coins & withdraw payouts."
@@ -441,11 +459,15 @@ def on_callback(call):
         reward = cfg["mining_reward"]
         res = users_col.update_one(
             {"_id": uid, "mining_active": True, "mining_ends_at": {"$lte": now}},
-            {"$inc": {"balance": reward, "total_earned": reward}, "$set": {"mining_active": False, "mining_started_at": 0, "mining_ends_at": 0}},
+            {
+                "$inc": {"balance": reward, "total_earned": reward, "completed_minings_count": 1},
+                "$set": {"mining_active": False, "mining_started_at": 0, "mining_ends_at": 0},
+            },
         )
         if res.modified_count == 0:
             bot.answer_callback_query(call.id, "Already claimed.", show_alert=True)
             return
+        try_verify_referral(uid, cfg)
         user.update({"mining_active": False, "mining_started_at": 0, "mining_ends_at": 0})
         bot.answer_callback_query(call.id, f"✅ +{reward} coins claimed!", show_alert=True)
         text, kb = build_mining_screen(uid, user, reward, now)
@@ -474,10 +496,7 @@ def on_callback(call):
     elif data == "tasks_hub":
         active_tasks = list(tasks_col.find({"active": True}).limit(6))
         kb = InlineKeyboardMarkup()
-        lines = [
-            "🎯 **Active Tasks**\n",
-            f"🛡️ Referral Anti-Scam: Invited users must complete **{REQUIRED_REFERRAL_TASKS}** task(s) to be verified.\n",
-        ]
+        lines = ["🎯 **Active Tasks**\n"]
         if not active_tasks:
             lines.append("No active tasks right now. Check back soon!")
         for t in active_tasks:
@@ -505,7 +524,6 @@ def on_callback(call):
             {"_id": uid},
             {"$inc": {"balance": task["reward"], "total_earned": task["reward"], "completed_tasks_count": 1}},
         )
-        try_verify_referral(uid, cfg)
         bot.answer_callback_query(call.id, f"✅ +{task['reward']} coins added!", show_alert=True)
         bot.edit_message_text(f"✅ Task **'{task['title']}'** completed! **+{task['reward']} coins**.", cid, mid, parse_mode="Markdown", reply_markup=back_home_markup())
 
@@ -529,14 +547,19 @@ def on_callback(call):
     elif data == "refer_hub":
         uname = bot.get_me().username
         link = f"https://t.me/{uname}?start={user['ref_code']}"
+        rule_text = (
+            f"complete **{REF_VERIFY_MININGS} minings AND watch {REF_VERIFY_ADS} ads**"
+            if REF_VERIFY_REQUIRE_BOTH
+            else f"complete **{REF_VERIFY_MININGS} mining cycles OR watch {REF_VERIFY_ADS} ads**"
+        )
         bot.edit_message_text(
-            f"👥 **Refer & Earn (Anti-Scam Verified)**\n\n"
+            f"👥 **Refer & Earn**\n\n"
             f"Your Code: `{user['ref_code']}`\n"
             f"Invite Link:\n`{link}`\n\n"
             f"• Bonus: **+{cfg['refer_reward']} coins** per verified friend\n"
-            f"• Rule: Friend must complete **{REQUIRED_REFERRAL_TASKS}** task(s) (ads alone do NOT verify)\n"
+            f"• How to verify: Your friend must {rule_text}\n"
             f"• Verified Referrals: **{user.get('refers_count', 0)}**\n"
-            f"• Pending (Task Incomplete): **{user.get('pending_refers_count', 0)}**",
+            f"• Waiting (Not Yet Active): **{user.get('pending_refers_count', 0)}**",
             cid, mid, parse_mode="Markdown", reply_markup=back_home_markup(),
         )
 
@@ -752,6 +775,7 @@ def api_app_complete():
                 "$set": {f"ad_slot_counts.{slot['id']}": new_used, f"ad_slot_resets.{slot['id']}": reset_at},
             },
         )
+        try_verify_referral(uid, cfg)
         return jsonify({
             "ok": True,
             "reward": slot["reward"],
@@ -782,7 +806,7 @@ def auth_ok():
 
 @app.route("/", methods=["GET"])
 def index():
-    return "Bot v7 Running!", 200
+    return "Bot v8 Running!", 200
 
 
 @app.route(f"/{BOT_TOKEN}", methods=["POST"])
