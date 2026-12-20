@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Ad Verification</title>
+  <title>Reward Hub</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <style>
     * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
@@ -22,7 +22,7 @@
       background: rgba(56, 189, 248, 0.12); color: #38bdf8;
     }
     h2 { margin: 0 0 6px; font-size: 20px; }
-    .sub { color: #94a3b8; font-size: 13px; margin-bottom: 14px; }
+    .sub { color: #94a3b8; font-size: 13px; margin-bottom: 14px; line-height: 1.45; }
     .box {
       background: #0b1120; border: 1px solid #1e293b; border-radius: 14px;
       padding: 16px; margin: 12px 0;
@@ -45,12 +45,12 @@
 </head>
 <body>
   <div class="card">
-    <div class="badge" id="badge">AD GATE</div>
+    <div class="badge" id="badge">SESSION</div>
     <h2 id="title">Loading...</h2>
     <div class="sub" id="subtitle">Syncing with server</div>
 
     <div class="box">
-      <div id="stepText" style="font-size:12px; color:#94a3b8;">Step 1 of 2</div>
+      <div id="stepText" style="font-size:12px; color:#94a3b8;">Ready</div>
       <div class="timer" id="timer">00:10</div>
       <div class="bar-wrap"><div class="bar" id="bar"></div></div>
     </div>
@@ -81,6 +81,11 @@
     let adIndex = 0;
     let waitingReturn = false;
 
+    function closeApp() {
+      if (tg) tg.close();
+      else window.close();
+    }
+
     function runTimer(seconds, label, onDone) {
       btnEl.disabled = true;
       let left = seconds;
@@ -99,14 +104,11 @@
     }
 
     function openExternalAd(url) {
-      if (tg && tg.openLink) {
-        tg.openLink(url);
-      } else {
-        window.open(url, "_blank", "noopener,noreferrer");
-      }
+      if (tg && tg.openLink) tg.openLink(url);
+      else window.open(url, "_blank", "noopener,noreferrer");
     }
 
-    async function postComplete(payloadMode) {
+    async function postComplete(payloadMode, onSuccess) {
       btnEl.disabled = true;
       statusEl.textContent = "Verifying with server...";
       const res = await fetch("/api/app/complete", {
@@ -118,13 +120,13 @@
       if (res.ok) {
         statusEl.style.color = "#4ade80";
         statusEl.textContent = data.message || "Verified!";
-        btnEl.textContent = "Back to Bot";
-        btnEl.className = "ok";
-        btnEl.disabled = false;
-        btnEl.onclick = () => tg ? tg.close() : window.close();
+        if (onSuccess) onSuccess(data);
       } else {
         statusEl.style.color = "#f87171";
         statusEl.textContent = data.error || "Error";
+        btnEl.textContent = "Back to Bot";
+        btnEl.disabled = false;
+        btnEl.onclick = closeApp;
       }
     }
 
@@ -143,7 +145,7 @@
         btnEl.onclick = () => {
           waitingReturn = true;
           openExternalAd(urls[adIndex % urls.length]);
-          statusEl.textContent = "Ad opened. Close or return to start 10s timer...";
+          statusEl.textContent = "Return after closing ad to start 10s timer...";
         };
       }
 
@@ -156,13 +158,62 @@
               statusEl.textContent = "Ad 1 verified! Now watch Ad 2.";
               showAdStep();
             } else {
-              postComplete("mine_gate");
+              postComplete("mine_gate", () => {
+                btnEl.textContent = "Back to Bot";
+                btnEl.className = "ok";
+                btnEl.disabled = false;
+                btnEl.onclick = closeApp;
+              });
             }
           });
         }
       });
 
       showAdStep();
+    }
+
+    function setupSlotAds() {
+      const cd = state.cooldown || 10;
+      titleEl.textContent = state.slot_title || "Watch Ads";
+      badgeEl.textContent = `${state.slot_remaining}/${state.slot_limit} LEFT`;
+      subEl.textContent = `You have ${state.slot_remaining} chances per hour. Each ad gives +${state.slot_reward} coins.`;
+
+      if (state.slot_remaining <= 0) {
+        stepEl.textContent = `Resets in ${state.slot_reset_in}s`;
+        timerEl.textContent = "00:00";
+        btnEl.textContent = "Back to Bot";
+        btnEl.disabled = false;
+        btnEl.onclick = closeApp;
+        return;
+      }
+
+      stepEl.textContent = `Chance ${state.slot_used + 1} of ${state.slot_limit}`;
+      timerEl.textContent = `00:${String(cd).padStart(2, "0")}`;
+      btnEl.textContent = `▶️ Watch Ad (+${state.slot_reward} Coins)`;
+      btnEl.disabled = false;
+      btnEl.onclick = () => {
+        if (state.slot_ad_url) openExternalAd(state.slot_ad_url);
+        runTimer(cd, "Verifying Ad...", () => {
+          postComplete("ad", (data) => {
+            state.slot_remaining = data.remaining;
+            state.slot_used += 1;
+            badgeEl.textContent = `${state.slot_remaining}/${state.slot_limit} LEFT`;
+            if (state.slot_remaining <= 0) {
+              statusEl.textContent = `All ${state.slot_limit} chances done! Returning to bot...`;
+              btnEl.textContent = "Back to Bot";
+              btnEl.className = "ok";
+              btnEl.disabled = false;
+              btnEl.onclick = closeApp;
+              setTimeout(closeApp, 1500);
+            } else {
+              subEl.textContent = `You have ${state.slot_remaining} chances left this hour.`;
+              stepEl.textContent = `Chance ${state.slot_used + 1} of ${state.slot_limit}`;
+              btnEl.textContent = `▶️ Watch Next Ad (+${state.slot_reward} Coins)`;
+              btnEl.disabled = false;
+            }
+          });
+        });
+      };
     }
 
     async function init() {
@@ -173,23 +224,26 @@
       if (mode === "mine_gate") {
         setupMiningGate();
       } else if (mode === "daily") {
-        titleEl.textContent = "📅 Daily Streak";
-        subEl.textContent = `Day ${state.streak + 1}/7 bonus`;
-        btnEl.textContent = "▶️ Watch Ad & Claim";
+        titleEl.textContent = `📅 Claim ${state.streak_reward} Coins`;
+        badgeEl.textContent = `DAY ${state.streak_day}/7`;
+        subEl.textContent = `Day ${state.streak_day} reward: +${state.streak_reward} coins (once per day)`;
+        stepEl.textContent = "Tap to watch ad & claim";
+        timerEl.textContent = `00:${String(cd).padStart(2, "0")}`;
+        btnEl.textContent = `🎁 Claim ${state.streak_reward} Coins`;
         btnEl.disabled = false;
         btnEl.onclick = () => {
           if (state.slot_ad_url) openExternalAd(state.slot_ad_url);
-          runTimer(cd, "Claiming Daily Bonus", () => postComplete("daily"));
+          runTimer(cd, "Crediting Daily Bonus", () => {
+            postComplete("daily", () => {
+              btnEl.textContent = "Back to Bot";
+              btnEl.className = "ok";
+              btnEl.disabled = false;
+              btnEl.onclick = closeApp;
+            });
+          });
         };
       } else {
-        titleEl.textContent = "📺 Video Reward";
-        subEl.textContent = "Coins credit automatically after timer";
-        btnEl.textContent = "▶️ Watch Ad";
-        btnEl.disabled = false;
-        btnEl.onclick = () => {
-          if (state.slot_ad_url) openExternalAd(state.slot_ad_url);
-          runTimer(cd, "Crediting Coins", () => postComplete("ad"));
-        };
+        setupSlotAds();
       }
     }
 
