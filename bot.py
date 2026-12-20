@@ -45,9 +45,9 @@ REQUIRED_CHANNELS = [
 TASK_DEFAULT_STAY_SEC = 25
 
 DEFAULT_AD_SLOTS = [
-    {"id": "slot_1", "title": "Slot 1", "reward": 50, "ad_url": "https://example.com/ad1"},
-    {"id": "slot_2", "title": "Slot 2", "reward": 25, "ad_url": "https://example.com/ad2"},
-    {"id": "slot_3", "title": "Slot 3", "reward": 15, "ad_url": "https://example.com/ad3"},
+    {"id": "slot_1", "title": "Slot 1", "reward": 50, "ad_url": "https://example.com/ad1", "enabled": True},
+    {"id": "slot_2", "title": "Slot 2", "reward": 25, "ad_url": "https://example.com/ad2", "enabled": False},
+    {"id": "slot_3", "title": "Slot 3", "reward": 15, "ad_url": "https://example.com/ad3", "enabled": False},
 ]
 
 DEFAULT_STREAK_REWARDS = {
@@ -124,6 +124,21 @@ def normalize_task_type(task: dict) -> str:
     return "channel" if extract_tg_username(task.get("url", "")) else "website"
 
 
+def normalize_ad_slots(raw_slots) -> list:
+    normalized = []
+    if isinstance(raw_slots, list):
+        for i, s in enumerate(raw_slots[:6], 1):
+            if isinstance(s, dict):
+                normalized.append({
+                    "id": str(s.get("id") or f"slot_{i}"),
+                    "title": str(s.get("title") or f"Slot {i}"),
+                    "reward": max(0, int(s.get("reward", 0) or 0)),
+                    "ad_url": str(s.get("ad_url") or "https://example.com/ad"),
+                    "enabled": bool(s.get("enabled", True)),
+                })
+    return normalized or [dict(x) for x in DEFAULT_AD_SLOTS]
+
+
 def log_activity(uid: int, kind: str, detail: str, coins: int = 0, meta: dict | None = None):
     u = users_col.find_one({"_id": uid}, {"name": 1, "username": 1}) or {}
     logs_col.insert_one({
@@ -154,8 +169,7 @@ def get_settings():
         settings_col.insert_one(DEFAULT_SETTINGS.copy())
         return DEFAULT_SETTINGS.copy()
     merged = {**DEFAULT_SETTINGS, **doc}
-    if not isinstance(merged.get("ad_slots"), list) or not merged["ad_slots"]:
-        merged["ad_slots"] = DEFAULT_AD_SLOTS
+    merged["ad_slots"] = normalize_ad_slots(merged.get("ad_slots"))
     sr = dict(DEFAULT_STREAK_REWARDS)
     if isinstance(doc.get("streak_rewards"), dict):
         for k, v in doc["streak_rewards"].items():
@@ -607,7 +621,10 @@ def on_callback(call):
         elif data == "ads_hub":
             kb = InlineKeyboardMarkup()
             lines = ["📺 **Watch Ads**\n", f"Min stay: **{cfg['min_ad_dwell_sec']}s** • Return: **{cfg['ad_gap_timer_sec']}s**\n"]
-            for slot in cfg["ad_slots"]:
+            enabled_slots = [s for s in cfg["ad_slots"] if s.get("enabled", True)]
+            if not enabled_slots:
+                lines.append("No ad slots are active right now.")
+            for slot in enabled_slots:
                 used, rem, reset_at, limit_hr = get_slot_quota(user, slot["id"], cfg, now)
                 label = f"{slot['title']} (+{slot['reward']} Coins)"
                 lines.append(f"• **{label}** — `{rem}/{limit_hr}` left ({format_duration(reset_at - now)})")
@@ -905,7 +922,7 @@ def api_app_state():
     user = get_user(uid)
     cfg = get_settings()
     now = time.time()
-    slots = cfg["ad_slots"]
+    slots = [s for s in cfg["ad_slots"] if s.get("enabled", True)] or cfg["ad_slots"]
     slot = next((s for s in slots if s["id"] == slot_id), slots[0])
     used, rem, reset_at, limit_hr = get_slot_quota(user, slot["id"], cfg, now)
     next_day = get_next_streak_day(user, now)
@@ -968,7 +985,9 @@ def api_app_complete():
 
     if mode == "ad":
         slots = cfg["ad_slots"]
-        slot = next((s for s in slots if s["id"] == slot_id), slots[0])
+        slot = next((s for s in slots if s["id"] == slot_id), None)
+        if not slot or not slot.get("enabled", True):
+            return jsonify({"error": "This ad slot is currently disabled"}), 400
         used, rem, reset_at, limit_hr = get_slot_quota(user, slot["id"], cfg, now)
         if rem <= 0:
             return jsonify({"error": f"Hourly limit reached ({limit_hr}/{limit_hr})"}), 400
@@ -999,7 +1018,7 @@ def auth_ok():
 
 @app.route("/", methods=["GET"])
 def index():
-    return "Bot v13 Running!", 200
+    return "Bot v14 Running!", 200
 
 
 @app.route(f"/{BOT_TOKEN}", methods=["POST"])
@@ -1099,7 +1118,7 @@ def admin_settings():
         if isinstance(raw_ch, list):
             updates["required_channels"] = [(s if s.startswith("@") else f"@{s}") for s in (str(x).strip() for x in raw_ch) if s][:2]
     if isinstance(d.get("ad_slots"), list) and d["ad_slots"]:
-        updates["ad_slots"] = [{"id": str(s.get("id") or f"slot_{i}"), "title": str(s.get("title") or f"Slot {i}"), "reward": max(0, int(s.get("reward", 0) or 0)), "ad_url": str(s.get("ad_url") or "https://example.com/ad")} for i, s in enumerate(d["ad_slots"][:6], 1)]
+        updates["ad_slots"] = normalize_ad_slots(d["ad_slots"])
     if isinstance(d.get("streak_rewards"), dict):
         updates["streak_rewards"] = {str(day): max(0, int(d["streak_rewards"].get(str(day), DEFAULT_STREAK_REWARDS[str(day)]) or 0)) for day in range(1, 8)}
     if updates:
