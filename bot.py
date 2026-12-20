@@ -17,20 +17,27 @@ MONGO_URI = os.environ.get(
 )
 ADMIN_SECRET = os.environ.get("ADMIN_SECRET", "ChangeThisStrongSecret_2026")
 WEBHOOK_URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
+ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID", "").strip()
 
-# Withdrawal/Exchange unlock ke liye compulsory channel(s)
 REQUIRED_CHANNELS = [
     # "@YourChannelUsername1",
 ]
 
-MINING_DURATION_SEC = 3600  # Exact 1 hour
-COIN_TO_INR_RATE = 100      # 100 coins = ₹1 (1000 coins = ₹10)
+MINING_DURATION_SEC = 3600       # Exact 1 hour
+REQUIRED_MINING_ADS = 2          # 2 ads required before starting mining
+MINING_AD_WINDOW_SEC = 3600      # Ad unlock valid for 1 hour
+AD_GAP_TIMER_SEC = 10            # 10s timer between Ad 1 and Ad 2
+COIN_TO_INR_RATE = 100           # 100 coins = ₹1 (1000 coins = ₹10)
 
-# Ad Slots (Bina kisi ad-network naam ke)
 AD_SLOTS = [
     {"id": "slot_1", "title": "Watch & Earn +20 Coins", "reward": 20, "ad_url": "https://example.com/ad1"},
     {"id": "slot_2", "title": "Watch & Earn +25 Coins", "reward": 25, "ad_url": "https://example.com/ad2"},
     {"id": "slot_3", "title": "Watch & Earn +15 Coins", "reward": 15, "ad_url": "https://example.com/ad3"},
+]
+
+MINING_AD_URLS = [
+    "https://example.com/mining-ad-1",  # Replace with Monetag / Direct Link 1
+    "https://example.com/mining-ad-2",  # Replace with Monetag / Direct Link 2
 ]
 
 STREAK_REWARDS = {
@@ -78,6 +85,31 @@ def get_display_name(user):
     return user.first_name or user.username or "User"
 
 
+def format_duration(seconds: float) -> str:
+    sec = max(0, int(seconds))
+    h = sec // 3600
+    m = (sec % 3600) // 60
+    s = sec % 60
+    if h > 0:
+        return f"{h}h {m:02d}m {s:02d}s"
+    return f"{m:02d}m {s:02d}s"
+
+
+def build_progress_bar(progress: float, length: int = 10) -> str:
+    clamped = max(0.0, min(1.0, progress))
+    filled = int(round(clamped * length))
+    return "█" * filled + "░" * (length - filled)
+
+
+def notify_admin(text: str):
+    if not ADMIN_CHAT_ID:
+        return
+    try:
+        bot.send_message(int(ADMIN_CHAT_ID), text, parse_mode="Markdown")
+    except Exception:
+        pass
+
+
 def get_user(user_id, name="", username="", referred_by=None):
     user = users_col.find_one({"_id": user_id})
     ref_code = generate_ref_code(user_id)
@@ -100,6 +132,8 @@ def get_user(user_id, name="", username="", referred_by=None):
             "mining_active": False,
             "mining_started_at": 0,
             "mining_ends_at": 0,
+            "mining_ads_done": 0,
+            "mining_ads_unlocked_until": 0,
             "last_daily_time": 0,
             "streak": 0,
             "referred_by": referred_by,
@@ -135,12 +169,89 @@ def webapp_url(uid: int, mode: str, extra: str = "") -> str:
     return f"{base}/app{q}"
 
 
+def has_valid_mining_ads(user: dict, now: float) -> bool:
+    return (
+        int(user.get("mining_ads_done", 0) or 0) >= REQUIRED_MINING_ADS
+        and float(user.get("mining_ads_unlocked_until", 0) or 0) > now
+    )
+
+
+def build_mining_screen(uid: int, user: dict, reward: int, now: float):
+    kb = InlineKeyboardMarkup()
+    active = bool(user.get("mining_active"))
+    started_at = float(user.get("mining_started_at", 0) or 0)
+    ends_at = float(user.get("mining_ends_at", 0) or 0)
+
+    if active and now < ends_at:
+        elapsed = max(0.0, now - started_at)
+        remaining = max(0.0, ends_at - now)
+        pct = (elapsed / MINING_DURATION_SEC) * 100
+        bar = build_progress_bar(elapsed / MINING_DURATION_SEC)
+        text = (
+            "⛏️ **Mining Active (1-Hour Cycle)**\n\n"
+            "Status: **Mining in progress...**\n"
+            f"Reward: **+{reward} coins**\n"
+            f"Progress: `[{bar}]` **{pct:.0f}%**\n"
+            f"Remaining: **{format_duration(remaining)}**"
+        )
+        kb.add(InlineKeyboardButton("🔄 Refresh Status", callback_data="mine_hub"))
+        kb.add(InlineKeyboardButton("🔙 Back", callback_data="home"))
+        return text, kb
+
+    if active and now >= ends_at:
+        bar = build_progress_bar(1.0)
+        text = (
+            "⛏️ **Mining Complete!**\n\n"
+            "Status: **Ready to Claim**\n"
+            f"Reward: **+{reward} coins**\n"
+            f"Progress: `[{bar}]` **100%**\n"
+            "Remaining: **00m 00s**"
+        )
+        kb.add(InlineKeyboardButton(f"🎁 Claim +{reward} Coins", callback_data="mine_claim"))
+        kb.add(InlineKeyboardButton("🔙 Back", callback_data="home"))
+        return text, kb
+
+    unlocked = has_valid_mining_ads(user, now)
+    ads_done = int(user.get("mining_ads_done", 0) or 0) if float(user.get("mining_ads_unlocked_until", 0) or 0) > now else 0
+    bar = build_progress_bar(ads_done / REQUIRED_MINING_ADS)
+
+    if unlocked:
+        text = (
+            "⛏️ **Mining Rig Ready**\n\n"
+            "Status: **Ads Verified (Unlocked for 1h)**\n"
+            f"Reward: **+{reward} coins**\n"
+            f"Ad Gate: `[{bar}]` **{REQUIRED_MINING_ADS}/{REQUIRED_MINING_ADS}**\n"
+            "Duration: **1 hour**\n\n"
+            "Tap **Start Mining** below to launch your 1-hour cycle."
+        )
+        kb.add(InlineKeyboardButton("⚡ Start Mining", callback_data="mine_start"))
+    else:
+        text = (
+            "⛏️ **Watch Ad to Start Mining**\n\n"
+            "Status: **Ad Required**\n"
+            f"Reward: **+{reward} coins**\n"
+            f"Ad Gate: `[{bar}]` **{ads_done}/{REQUIRED_MINING_ADS} ads**\n"
+            "Flow: **Ad 1 → 10s Timer → Ad 2 → Unlock Mining**\n\n"
+            "Watch the required ads first, then start your 1-hour mining rig."
+        )
+        kb.add(
+            InlineKeyboardButton(
+                "📺 Watch Required Ad",
+                web_app=WebAppInfo(url=webapp_url(uid, "mine_gate")),
+            )
+        )
+        kb.add(InlineKeyboardButton("⚡ Start Mining", callback_data="mine_start"))
+
+    kb.add(InlineKeyboardButton("🔙 Back", callback_data="home"))
+    return text, kb
+
+
 # ================= CLEAN ONBOARDING (NO RATE) =================
 def home_text(name: str, user: dict) -> str:
     return (
         f"Hello **{name}**! 👋\n\n"
         f"Welcome to your personal reward hub.\n\n"
-        f"⛏️ **Mining:** Power your 1-hour rig & earn every cycle.\n"
+        f"⛏️ **Mining:** 1-hour in-bot cycle with live status bar.\n"
         f"📺 **Watch Ads:** Short sessions with automatic coin credit.\n"
         f"🎯 **Tasks:** Complete quick partner campaigns for bonuses.\n"
         f"📅 **Daily Streak:** Keep your 7-day streak alive for mega drops.\n"
@@ -168,7 +279,7 @@ def main_menu_markup():
 
 def back_home_markup():
     kb = InlineKeyboardMarkup()
-    kb.add(InlineKeyboardButton("🔙 Main Menu", callback_data="home"))
+    kb.add(InlineKeyboardButton("🔙 Back", callback_data="home"))
     return kb
 
 
@@ -226,24 +337,79 @@ def on_callback(call):
         bot.edit_message_text(home_text(name, user), cid, mid, parse_mode="Markdown", reply_markup=main_menu_markup())
 
     elif data == "mine_hub":
-        kb = InlineKeyboardMarkup()
-        if user.get("mining_active") and now < user.get("mining_ends_at", 0):
-            status = "Running"
-            btn_label = "⏱️ View Live Mining"
-        elif user.get("mining_active"):
-            status = "Ready to Claim"
-            btn_label = "🎁 Claim Mining Reward"
-        else:
-            status = "Idle (Ad Required)"
-            btn_label = "⛏️ Start Mining (Watch Ad)"
+        text, kb = build_mining_screen(uid, user, cfg["mining_reward"], now)
+        bot.edit_message_text(text, cid, mid, parse_mode="Markdown", reply_markup=kb)
 
-        kb.add(InlineKeyboardButton(btn_label, web_app=WebAppInfo(url=webapp_url(uid, "mine"))))
-        kb.add(InlineKeyboardButton("🔙 Main Menu", callback_data="home"))
+    elif data == "mine_start":
+        if user.get("mining_active") and now < float(user.get("mining_ends_at", 0) or 0):
+            bot.answer_callback_query(call.id, "Mining is already running!", show_alert=True)
+            return
 
-        bot.edit_message_text(
-            f"⛏️ **Mining Rig**\n\nStatus: **{status}**\nCycle Reward: **+{cfg['mining_reward']} coins**\n\nOpen the Mining Rig to watch the required ad, start your 1-hour cycle, and track the live second-by-second timer.",
-            cid, mid, parse_mode="Markdown", reply_markup=kb
+        if not has_valid_mining_ads(user, now):
+            kb = InlineKeyboardMarkup()
+            kb.add(
+                InlineKeyboardButton(
+                    "📺 Watch Required Ad",
+                    web_app=WebAppInfo(url=webapp_url(uid, "mine_gate")),
+                )
+            )
+            kb.add(InlineKeyboardButton("🔙 Back", callback_data="mine_hub"))
+            bot.answer_callback_query(
+                call.id,
+                "Ad required! Please watch the required ads first before starting mining.",
+                show_alert=True,
+            )
+            bot.edit_message_text(
+                "🔒 **Ad Required to Start Mining**\n\n"
+                "Please watch the required ads first before starting mining. "
+                "Once both ads and the 10-second timer complete, you can start your 1-hour cycle.",
+                cid,
+                mid,
+                parse_mode="Markdown",
+                reply_markup=kb,
+            )
+            return
+
+        ends_at = now + MINING_DURATION_SEC
+        users_col.update_one(
+            {"_id": uid},
+            {
+                "$set": {
+                    "mining_active": True,
+                    "mining_started_at": now,
+                    "mining_ends_at": ends_at,
+                    "mining_ads_done": 0,
+                    "mining_ads_unlocked_until": 0,
+                }
+            },
         )
+        user["mining_active"] = True
+        user["mining_started_at"] = now
+        user["mining_ends_at"] = ends_at
+        user["mining_ads_done"] = 0
+        user["mining_ads_unlocked_until"] = 0
+        bot.answer_callback_query(call.id, "⛏️ 1-hour mining started!")
+        text, kb = build_mining_screen(uid, user, cfg["mining_reward"], now)
+        bot.edit_message_text(text, cid, mid, parse_mode="Markdown", reply_markup=kb)
+
+    elif data == "mine_claim":
+        if not user.get("mining_active") or now < float(user.get("mining_ends_at", 0) or 0):
+            bot.answer_callback_query(call.id, "Mining timer is not finished yet.", show_alert=True)
+            return
+        reward = cfg["mining_reward"]
+        res = users_col.update_one(
+            {"_id": uid, "mining_active": True, "mining_ends_at": {"$lte": now}},
+            {"$inc": {"balance": reward, "total_earned": reward}, "$set": {"mining_active": False, "mining_started_at": 0, "mining_ends_at": 0}},
+        )
+        if res.modified_count == 0:
+            bot.answer_callback_query(call.id, "Already claimed.", show_alert=True)
+            return
+        user["mining_active"] = False
+        user["mining_started_at"] = 0
+        user["mining_ends_at"] = 0
+        bot.answer_callback_query(call.id, f"✅ +{reward} coins claimed!", show_alert=True)
+        text, kb = build_mining_screen(uid, user, reward, now)
+        bot.edit_message_text(text, cid, mid, parse_mode="Markdown", reply_markup=kb)
 
     elif data == "ads_hub":
         if now - user.get("ad_hour_reset", 0) >= 3600:
@@ -258,13 +424,13 @@ def on_callback(call):
                 kb.add(
                     InlineKeyboardButton(
                         f"▶️ {slot['title']}",
-                        web_app=WebAppInfo(url=webapp_url(uid, "ad", f"slot={slot['id']}"))
+                        web_app=WebAppInfo(url=webapp_url(uid, "ad", f"slot={slot['id']}")),
                     )
                 )
-        kb.add(InlineKeyboardButton("🔙 Main Menu", callback_data="home"))
+        kb.add(InlineKeyboardButton("🔙 Back", callback_data="home"))
         bot.edit_message_text(
-            f"📺 **Watch Ads ({left_hr}/{limit} left this hour)**\n\nPick any video below. Once the timer ends, coins are **credited automatically** — no extra claim button needed.",
-            cid, mid, parse_mode="Markdown", reply_markup=kb
+            f"📺 **Watch Ads ({left_hr}/{limit} left this hour)**\n\nPick any slot below. Once completed, coins credit automatically.",
+            cid, mid, parse_mode="Markdown", reply_markup=kb,
         )
 
     elif data == "tasks_hub":
@@ -281,11 +447,14 @@ def on_callback(call):
             if not done:
                 kb.add(InlineKeyboardButton(f"🔗 {t['title'][:20]}", url=t["url"]))
                 kb.add(InlineKeyboardButton(f"Claim +{t['reward']}", callback_data=f"task_claim:{tid}"))
-        kb.add(InlineKeyboardButton("🔙 Main Menu", callback_data="home"))
+        kb.add(InlineKeyboardButton("🔙 Back", callback_data="home"))
         bot.edit_message_text("\n".join(lines), cid, mid, parse_mode="Markdown", reply_markup=kb)
 
     elif data.startswith("task_claim:"):
         tid = data.split(":", 1)[1]
+        if not ObjectId.is_valid(tid):
+            bot.answer_callback_query(call.id, "Invalid task.", show_alert=True)
+            return
         if task_claims_col.find_one({"user_id": uid, "task_id": tid}):
             bot.answer_callback_query(call.id, "Already claimed!", show_alert=True)
             return
@@ -306,11 +475,11 @@ def on_callback(call):
         kb = InlineKeyboardMarkup()
         if can:
             kb.add(InlineKeyboardButton("🎁 Watch & Claim Daily Bonus", web_app=WebAppInfo(url=webapp_url(uid, "daily"))))
-        kb.add(InlineKeyboardButton("🔙 Main Menu", callback_data="home"))
+        kb.add(InlineKeyboardButton("🔙 Back", callback_data="home"))
         status = "🟢 Ready to claim today!" if can else "⏳ Already claimed today."
         bot.edit_message_text(
             f"📅 **Daily Streak (Day {streak}/7)**\n{status}\n\n{chart}\n\n🏆 Full 7-Day Total: **{total_7d} coins**",
-            cid, mid, parse_mode="Markdown", reply_markup=kb
+            cid, mid, parse_mode="Markdown", reply_markup=kb,
         )
 
     elif data == "refer_hub":
@@ -318,7 +487,7 @@ def on_callback(call):
         link = f"https://t.me/{uname}?start={user['ref_code']}"
         bot.edit_message_text(
             f"👥 **Refer & Earn**\n\nYour Code: `{user['ref_code']}`\nInvite Link:\n`{link}`\n\n• Bonus: **+{cfg['refer_reward']} coins** per verified friend\n• Verified Referrals: **{user.get('refers_count', 0)}**",
-            cid, mid, parse_mode="Markdown", reply_markup=back_home_markup()
+            cid, mid, parse_mode="Markdown", reply_markup=back_home_markup(),
         )
 
     elif data == "wallet_hub":
@@ -328,7 +497,7 @@ def on_callback(call):
         kb = InlineKeyboardMarkup()
         kb.add(InlineKeyboardButton(f"🔄 Exchange ({min_coins} → ₹{min_inr:.0f})", callback_data="exchange_now"))
         kb.add(InlineKeyboardButton("💸 Withdraw", callback_data="withdraw_menu"))
-        kb.add(InlineKeyboardButton("🔙 Main Menu", callback_data="home"))
+        kb.add(InlineKeyboardButton("🔙 Back", callback_data="home"))
         bot.edit_message_text(
             f"💰 **Wallet & Exchange**\n\n"
             f"• Exchange Rate: **100 coins = ₹1** (**{min_coins} coins = ₹{min_inr:.0f}**)\n"
@@ -336,7 +505,7 @@ def on_callback(call):
             f"• Pending Exchange: **₹{user.get('pending_inr', 0):.2f}**\n"
             f"• Approved Balance: **₹{user.get('approved_inr', 0):.2f}**\n"
             f"• Referrals: **{user['refers_count']}** | Ads Watched: **{user['ads_watched_total']}**",
-            cid, mid, parse_mode="Markdown", reply_markup=kb
+            cid, mid, parse_mode="Markdown", reply_markup=kb,
         )
 
     elif data == "exchange_now":
@@ -356,9 +525,10 @@ def on_callback(call):
             "status": "pending",
             "created_at": datetime.utcnow().isoformat(),
         })
+        notify_admin(f"📩 **Exchange Request**\nUser: `{uid}` ({user['name']})\nCoins: **{amt}** → ₹{inr_val:.2f}")
         bot.edit_message_text(
-            f"📩 **Exchange Request Sent!**\n\nConverted: **{amt} coins → ₹{inr_val:.2f}**\nYour request is now **with Admin**. Within **24 hours**, it will be approved or rejected.\nOnce approved, your INR balance unlocks automatically in Wallet.",
-            cid, mid, parse_mode="Markdown", reply_markup=back_home_markup()
+            f"📩 **Exchange Request Sent!**\n\nConverted: **{amt} coins → ₹{inr_val:.2f}**\nYour request is now **with Admin**. Within **24 hours**, it will be approved or rejected.",
+            cid, mid, parse_mode="Markdown", reply_markup=back_home_markup(),
         )
 
     elif data == "withdraw_menu":
@@ -375,7 +545,7 @@ def on_callback(call):
             bot.answer_callback_query(
                 call.id,
                 f"Locked! You need at least ₹{min_inr:.0f} approved balance before withdrawing.",
-                show_alert=True
+                show_alert=True,
             )
             return
 
@@ -388,14 +558,14 @@ def on_callback(call):
         kb.add(InlineKeyboardButton("🔙 Wallet", callback_data="wallet_hub"))
         bot.edit_message_text(
             f"💸 **Choose Withdrawal Method**\n\nApproved Balance: **₹{user['approved_inr']:.2f}**\nMinimum Payout: **₹{min_inr:.0f}**",
-            cid, mid, parse_mode="Markdown", reply_markup=kb
+            cid, mid, parse_mode="Markdown", reply_markup=kb,
         )
 
     elif data.startswith("wd_method:"):
         method = data.split(":", 1)[1]
         bot.edit_message_text(
             f"💸 **{method} Withdrawal**\n\nSend your details in this format:\n`/withdraw {method} YOUR_ID_OR_ADDRESS`\n\nExample:\n`/withdraw UPI name@upi`",
-            cid, mid, parse_mode="Markdown", reply_markup=back_home_markup()
+            cid, mid, parse_mode="Markdown", reply_markup=back_home_markup(),
         )
 
 
@@ -424,8 +594,15 @@ def cmd_withdraw(message):
         bot.reply_to(message, "Supported methods: `UPI`, `PayPal`, `USDT`.", parse_mode="Markdown")
         return
 
-    inr_amt = user["approved_inr"]
-    users_col.update_one({"_id": uid}, {"$set": {"approved_inr": 0.0}})
+    inr_amt = float(user["approved_inr"])
+    res = users_col.update_one(
+        {"_id": uid, "approved_inr": {"$gte": min_inr}},
+        {"$set": {"approved_inr": 0.0}},
+    )
+    if res.modified_count == 0:
+        bot.reply_to(message, "🔒 Balance check failed. Try again.")
+        return
+
     exchanges_col.insert_one({
         "user_id": uid,
         "ref_code": user["ref_code"],
@@ -436,14 +613,15 @@ def cmd_withdraw(message):
         "status": "payout_pending",
         "created_at": datetime.utcnow().isoformat(),
     })
+    notify_admin(f"💸 **Withdrawal Request**\nUser: `{uid}` ({user['name']})\nMethod: **{method}**\nAmount: **₹{inr_amt:.2f}**\nAddress: `{address}`")
     bot.reply_to(
         message,
         f"✅ **{method} Withdrawal Submitted!**\nAmount: **₹{inr_amt:.2f}**\nDestination: `{address}`\nAdmin will process it within 24 hours.",
-        parse_mode="Markdown"
+        parse_mode="Markdown",
     )
 
 
-# ================= WEB APP (index.html) & AUTO-VERIFY APIS =================
+# ================= WEB APP (MINING GATE, ADS & DAILY STREAK) =================
 @app.route("/app", methods=["GET"])
 def serve_webapp():
     return send_file("index.html")
@@ -456,14 +634,20 @@ def api_app_state():
         return jsonify({"error": "Missing uid"}), 400
     user = get_user(uid)
     cfg = get_settings()
+    now = time.time()
+    slot_id = request.args.get("slot", "slot_1")
+    slot = next((s for s in AD_SLOTS if s["id"] == slot_id), AD_SLOTS[0])
     return jsonify({
         "balance": user["balance"],
-        "mining_active": user.get("mining_active", False),
-        "mining_ends_at": user.get("mining_ends_at", 0),
-        "mining_reward": cfg["mining_reward"],
         "cooldown": cfg["ad_cooldown_seconds"],
+        "ad_gap_seconds": AD_GAP_TIMER_SEC,
+        "required_mining_ads": REQUIRED_MINING_ADS,
+        "mining_ads_done": int(user.get("mining_ads_done", 0) or 0) if float(user.get("mining_ads_unlocked_until", 0) or 0) > now else 0,
+        "mining_unlocked": has_valid_mining_ads(user, now),
+        "mining_ad_urls": MINING_AD_URLS,
+        "slot_ad_url": slot["ad_url"],
         "streak": user.get("streak", 0),
-        "server_time": time.time(),
+        "server_time": now,
     }), 200
 
 
@@ -480,27 +664,21 @@ def api_app_complete():
     cfg = get_settings()
     now = time.time()
 
-    if mode == "mine_start":
-        ends_at = now + MINING_DURATION_SEC
+    if mode == "mine_gate":
+        unlock_until = now + MINING_AD_WINDOW_SEC
         users_col.update_one(
             {"_id": uid},
-            {"$set": {"mining_active": True, "mining_started_at": now, "mining_ends_at": ends_at, "last_ad_time": now}}
-        )
-        return jsonify({"ok": True, "mining_ends_at": ends_at, "server_time": now, "message": "Mining started for 1 hour!"}), 200
-
-    if mode == "mine_claim":
-        if not user.get("mining_active") or now < user.get("mining_ends_at", 0):
-            return jsonify({"error": "Timer not finished yet"}), 400
-        reward = cfg["mining_reward"]
-        users_col.update_one(
-            {"_id": uid},
-            {"$inc": {"balance": reward, "total_earned": reward}, "$set": {"mining_active": False, "mining_ends_at": 0}}
+            {"$set": {"mining_ads_done": REQUIRED_MINING_ADS, "mining_ads_unlocked_until": unlock_until}},
         )
         try:
-            bot.send_message(uid, f"⛏️ **Mining Completed!** +{reward} coins added automatically.", parse_mode="Markdown")
+            bot.send_message(
+                uid,
+                "✅ **Mining Ads Verified!** Go back to **Mining** and tap **Start Mining** (valid for 1 hour).",
+                parse_mode="Markdown",
+            )
         except Exception:
             pass
-        return jsonify({"ok": True, "reward": reward, "message": f"+{reward} coins added!"}), 200
+        return jsonify({"ok": True, "message": "Mining unlocked for 1 hour!"}), 200
 
     if mode == "ad":
         if now - user.get("ad_hour_reset", 0) >= 3600:
@@ -513,9 +691,8 @@ def api_app_complete():
         reward = slot["reward"]
         users_col.update_one(
             {"_id": uid},
-            {"$inc": {"balance": reward, "total_earned": reward, "ads_watched_total": 1, "ads_this_hour": 1}, "$set": {"last_ad_time": now}}
+            {"$inc": {"balance": reward, "total_earned": reward, "ads_watched_total": 1, "ads_this_hour": 1}, "$set": {"last_ad_time": now}},
         )
-        # Referral unlock on 1st ad
         if user.get("referred_by") and not user.get("refer_paid"):
             ref_id = user["referred_by"]
             rb = cfg["refer_reward"]
@@ -534,7 +711,7 @@ def api_app_complete():
         bonus = STREAK_REWARDS[next_day]
         users_col.update_one(
             {"_id": uid},
-            {"$inc": {"balance": bonus, "total_earned": bonus}, "$set": {"last_daily_time": now, "streak": next_day}}
+            {"$inc": {"balance": bonus, "total_earned": bonus}, "$set": {"last_daily_time": now, "streak": next_day}},
         )
         try:
             bot.send_message(uid, f"🔥 **Day {next_day}/7 Streak Claimed!** +{bonus} coins added.", parse_mode="Markdown")
@@ -547,13 +724,15 @@ def api_app_complete():
 
 # ================= FLASK WEBHOOK & ADMIN API =================
 def auth_ok():
+    if not ADMIN_SECRET:
+        return False
     secret = request.args.get("secret") or (request.json or {}).get("secret")
     return secret == ADMIN_SECRET
 
 
 @app.route("/", methods=["GET"])
 def index():
-    return "Bot v3 Running!", 200
+    return "Bot v5 Running!", 200
 
 
 @app.route(f"/{BOT_TOKEN}", methods=["POST"])
@@ -578,16 +757,18 @@ def admin_exchange_action():
     if not auth_ok():
         return jsonify({"error": "Unauthorized"}), 401
     d = request.json or {}
+    if not ObjectId.is_valid(str(d.get("id", ""))):
+        return jsonify({"error": "Invalid id"}), 400
     doc = exchanges_col.find_one({"_id": ObjectId(d["id"])})
     if not doc:
         return jsonify({"error": "Not found"}), 404
 
     if doc["status"] == "pending":
-        if d["action"] == "approve":
+        if d.get("action") == "approve":
             exchanges_col.update_one({"_id": doc["_id"]}, {"$set": {"status": "approved"}})
             users_col.update_one({"_id": doc["user_id"]}, {"$inc": {"pending_inr": -doc["inr"], "approved_inr": doc["inr"]}})
             try:
-                bot.send_message(doc["user_id"], f"✅ **Exchange Approved!**\n**₹{doc['inr']:.2f}** is now unlocked in your Wallet. You can withdraw now!", parse_mode="Markdown")
+                bot.send_message(doc["user_id"], f"✅ **Exchange Approved!**\n**₹{doc['inr']:.2f}** is now unlocked in your Wallet.", parse_mode="Markdown")
             except Exception:
                 pass
         else:
@@ -598,7 +779,7 @@ def admin_exchange_action():
             except Exception:
                 pass
     elif doc["status"] == "payout_pending":
-        status = "paid" if d["action"] == "approve" else "payout_rejected"
+        status = "paid" if d.get("action") == "approve" else "payout_rejected"
         exchanges_col.update_one({"_id": doc["_id"]}, {"$set": {"status": status}})
         if status == "payout_rejected":
             users_col.update_one({"_id": doc["user_id"]}, {"$inc": {"approved_inr": doc["inr"]}})
@@ -613,9 +794,16 @@ def admin_exchange_action():
     return jsonify({"ok": True}), 200
 
 
-if WEBHOOK_URL:
-    bot.remove_webhook()
-    bot.set_webhook(url=f"{WEBHOOK_URL}/{BOT_TOKEN}")
+def configure_webhook():
+    if WEBHOOK_URL:
+        try:
+            bot.remove_webhook()
+            bot.set_webhook(url=f"{WEBHOOK_URL}/{BOT_TOKEN}")
+        except Exception:
+            pass
+
+
+configure_webhook()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
