@@ -1,5 +1,6 @@
 import os
 import time
+import uuid
 import hashlib
 from datetime import datetime
 from flask import Flask, request, jsonify, send_file
@@ -26,13 +27,14 @@ REQUIRED_CHANNELS = [
 MINING_DURATION_SEC = 3600       # Exact 1 hour
 REQUIRED_MINING_ADS = 2          # 2 ads required before starting mining
 MINING_AD_WINDOW_SEC = 3600      # Ad unlock valid for 1 hour
-AD_GAP_TIMER_SEC = 10            # 10s timer between Ad 1 and Ad 2
+AD_GAP_TIMER_SEC = 10            # 10s verification timer AFTER returning from ad
+MIN_AD_DWELL_SEC = 12            # Minimum seconds user must stay on external ad
 ADS_PER_SLOT_PER_HOUR = 5        # 5 chances per slot per user per hour
 
 # Referral verification (EITHER condition unlocks verified referral)
 REF_VERIFY_MININGS = 2           # At least 2 completed mining cycles
 REF_VERIFY_ADS = 10              # OR at least 10 watched ads
-REF_VERIFY_REQUIRE_BOTH = False  # False = OR (easier for users), True = AND (stricter)
+REF_VERIFY_REQUIRE_BOTH = False  # False = OR, True = AND
 
 COIN_TO_INR_RATE = 100           # 100 coins = ₹1 (1000 coins = ₹10)
 
@@ -73,6 +75,7 @@ tasks_col = db["tasks"]
 task_claims_col = db["task_claims"]
 exchanges_col = db["exchanges"]
 settings_col = db["settings"]
+ad_sessions_col = db["ad_sessions"]
 
 pending_flows = {}
 
@@ -169,7 +172,6 @@ def referral_condition_query():
 
 
 def try_verify_referral(uid: int, cfg: dict):
-    """Atomic anti-scam referral verifier: OR (default) or AND on mining + ads."""
     fresh = users_col.find_one({"_id": uid})
     if not fresh or fresh.get("refer_paid"):
         return
@@ -478,7 +480,7 @@ def on_callback(call):
         lines = [
             "📺 **Watch Ads (Per-User Hourly Slots)**\n",
             "Each slot gives **5 chances per hour** for your account only. "
-            "Every completed ad credits coins immediately, and after 5/5 it resets after 1 hour.\n",
+            f"Stay on the ad for at least **{MIN_AD_DWELL_SEC}s**, then wait **{AD_GAP_TIMER_SEC}s** after returning.\n",
         ]
         for slot in AD_SLOTS:
             used, rem, reset_at = get_slot_quota(user, slot["id"], now)
@@ -726,6 +728,7 @@ def api_app_state():
         "balance": user["balance"],
         "cooldown": cfg["ad_cooldown_seconds"],
         "ad_gap_seconds": AD_GAP_TIMER_SEC,
+        "min_dwell_seconds": MIN_AD_DWELL_SEC,
         "mining_ad_urls": MINING_AD_URLS,
         "slot_id": slot["id"],
         "slot_title": slot["title"],
@@ -741,18 +744,53 @@ def api_app_state():
     }), 200
 
 
+@app.route("/api/app/ad_start", methods=["POST"])
+def api_app_ad_start():
+    d = request.json or {}
+    uid = int(d.get("uid", 0))
+    mode = d.get("mode", "ad")
+    slot_id = d.get("slot", "slot_1")
+    if not uid:
+        return jsonify({"error": "Missing uid"}), 400
+    now = time.time()
+    session_id = str(uuid.uuid4())
+    ad_sessions_col.insert_one({
+        "_id": session_id,
+        "uid": uid,
+        "mode": mode,
+        "slot": slot_id,
+        "started_at": now,
+        "used": False,
+    })
+    return jsonify({"ok": True, "session_id": session_id, "started_at": now}), 200
+
+
 @app.route("/api/app/complete", methods=["POST"])
 def api_app_complete():
     d = request.json or {}
     uid = int(d.get("uid", 0))
     mode = d.get("mode", "")
     slot_id = d.get("slot", "slot_1")
+    session_id = str(d.get("session_id", "") or "")
     if not uid:
         return jsonify({"error": "Missing uid"}), 400
 
     user = get_user(uid)
     cfg = get_settings()
     now = time.time()
+
+    sess = ad_sessions_col.find_one({"_id": session_id, "uid": uid, "used": False})
+    if not sess:
+        return jsonify({"error": "Invalid or expired ad session"}), 400
+    required_elapsed = MIN_AD_DWELL_SEC + AD_GAP_TIMER_SEC
+    if (now - float(sess.get("started_at", 0))) < required_elapsed:
+        return jsonify({"error": "Ad was closed too early. Watch the full ad first."}), 400
+    consumed = ad_sessions_col.find_one_and_update(
+        {"_id": session_id, "uid": uid, "used": False},
+        {"$set": {"used": True, "completed_at": now}},
+    )
+    if not consumed:
+        return jsonify({"error": "Ad session already used"}), 400
 
     if mode == "mine_gate":
         users_col.update_one(
@@ -806,7 +844,7 @@ def auth_ok():
 
 @app.route("/", methods=["GET"])
 def index():
-    return "Bot v8 Running!", 200
+    return "Bot v9 Running!", 200
 
 
 @app.route(f"/{BOT_TOKEN}", methods=["POST"])
