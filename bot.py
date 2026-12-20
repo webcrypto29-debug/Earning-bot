@@ -10,8 +10,11 @@ from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 from pymongo import MongoClient
 
 # ================= CONFIGURATION =================
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "YOUR_BOT_TOKEN")
-MONGO_URI = os.environ.get("MONGO_URI", "YOUR_MONGO_URI")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "9051100744:AAEOwOPV_hKckCbfHwDnmOMGNxUrws_lDzE")
+MONGO_URI = os.environ.get(
+    "MONGO_URI",
+    "mongodb+srv://vinitshyoran87_db_user:CwLQ%40dzX4TQ5xHK@cluster0.nu5n6fl.mongodb.net/?retryWrites=true&w=majority",
+)
 ADMIN_SECRET = os.environ.get("ADMIN_SECRET", "ChangeThisStrongSecret_2026")
 WEBHOOK_URL = os.environ.get("RENDER_EXTERNAL_URL", "")
 
@@ -371,7 +374,6 @@ def handle_callbacks(call):
             bot.answer_callback_query(call.id, "Already claimed today!", show_alert=True)
             return
 
-        # Reset streak if missed > 48h
         if (now - user.get("last_daily_time", 0)) > 172800 and user.get("last_daily_time", 0) != 0:
             next_day = 1
         else:
@@ -509,7 +511,7 @@ def api_update_coins():
         return jsonify({"error": "Unauthorized"}), 401
     data = request.json or {}
     uid = int(data.get("user_id"))
-    mode = data.get("mode", "add")  # "add", "sub", "set"
+    mode = data.get("mode", "add")
     amount = int(data.get("amount", 0))
     reason = data.get("reason", "Admin adjustment")
 
