@@ -45,7 +45,7 @@ REQUIRED_CHANNELS = [
 TASK_DEFAULT_STAY_SEC = 25
 
 DEFAULT_AD_SLOTS = [
-    {"id": "slot_1", "title": "Slot 1", "reward": 50, "ad_url": "https://example.com/ad1", "enabled": True},
+    {"id": "slot_1", "title": "Slot 1", "reward": 50, "ad_url": "https://monetag.com/zone/12534890", "enabled": True},
     {"id": "slot_2", "title": "Slot 2", "reward": 25, "ad_url": "https://example.com/ad2", "enabled": False},
     {"id": "slot_3", "title": "Slot 3", "reward": 15, "ad_url": "https://example.com/ad3", "enabled": False},
 ]
@@ -62,11 +62,14 @@ DEFAULT_SETTINGS = {
     "ref_verify_require_both": False,
     "mining_reward": 30,
     "mining_hours": 24,
+    "mining_ads_enabled": True,
     "required_mining_ads": 2,
     "mining_ad_window_sec": 3600,
     "ad_gap_timer_sec": 10,
     "min_ad_dwell_sec": 12,
     "ads_per_slot_per_hour": 5,
+    "monetag_zone_id": "12534890",
+    "daily_ad_url": "https://monetag.com/zone/12534890",
     "mining_ad_urls": [
         "https://example.com/mining-ad-1",
         "https://example.com/mining-ad-2",
@@ -169,6 +172,9 @@ def get_settings():
         settings_col.insert_one(DEFAULT_SETTINGS.copy())
         return DEFAULT_SETTINGS.copy()
     merged = {**DEFAULT_SETTINGS, **doc}
+    merged["mining_ads_enabled"] = bool(doc.get("mining_ads_enabled", True))
+    merged["monetag_zone_id"] = str(doc.get("monetag_zone_id") or "12534890").strip()
+    merged["daily_ad_url"] = str(doc.get("daily_ad_url") or "https://monetag.com/zone/12534890").strip()
     merged["ad_slots"] = normalize_ad_slots(merged.get("ad_slots"))
     sr = dict(DEFAULT_STREAK_REWARDS)
     if isinstance(doc.get("streak_rewards"), dict):
@@ -376,6 +382,8 @@ def is_subscribed_dynamic(user_id: int, cfg: dict):
 
 
 def has_valid_mining_ads(user: dict, cfg: dict, now: float) -> bool:
+    if not bool(cfg.get("mining_ads_enabled", True)):
+        return True
     req_ads = int(cfg.get("required_mining_ads", 2) or 2)
     return (
         int(user.get("mining_ads_done", 0) or 0) >= req_ads
@@ -387,6 +395,7 @@ def build_mining_screen(uid: int, user: dict, cfg: dict, now: float):
     reward = int(cfg["mining_reward"])
     req_ads = int(cfg.get("required_mining_ads", 2) or 2)
     gap_sec = int(cfg.get("ad_gap_timer_sec", 10) or 10)
+    mining_ads_enabled = bool(cfg.get("mining_ads_enabled", True))
     kb = InlineKeyboardMarkup()
     active = bool(user.get("mining_active"))
     started_at = float(user.get("mining_started_at", 0) or 0)
@@ -418,7 +427,8 @@ def build_mining_screen(uid: int, user: dict, cfg: dict, now: float):
     ads_done = int(user.get("mining_ads_done", 0) or 0) if float(user.get("mining_ads_unlocked_until", 0) or 0) > now else 0
     bar = build_progress_bar(ads_done / max(1, req_ads))
     if unlocked:
-        text = f"⛏️ **Mining Rig Ready**\n\nCycle: **{int(cfg.get('mining_hours', 24))}h** • Reward: **+{reward} coins**\nAd Gate: `[{bar}]` **{req_ads}/{req_ads}**"
+        gate_label = "Disabled (Direct Start)" if not mining_ads_enabled else f"`[{bar}]` **{req_ads}/{req_ads}**"
+        text = f"⛏️ **Mining Rig Ready**\n\nCycle: **{int(cfg.get('mining_hours', 24))}h** • Reward: **+{reward} coins**\nAd Gate: {gate_label}"
         kb.add(InlineKeyboardButton("⚡ Start Mining", callback_data="mine_start"))
     else:
         text = (
@@ -560,48 +570,56 @@ def on_callback(call):
     name = get_display_name(call.from_user)
     data = call.data or ""
     now = time.time()
+    answered = False
 
-    try:
-        bot.answer_callback_query(call.id)
-    except Exception:
-        pass
+    def alert(msg: str, show_alert: bool = True):
+        nonlocal answered
+        if answered:
+            return
+        answered = True
+        try:
+            bot.answer_callback_query(call.id, msg, show_alert=show_alert)
+        except Exception:
+            pass
 
     try:
         cfg = get_settings()
         user = get_user(uid, name, call.from_user.username or "")
         if user.get("banned"):
-            bot.answer_callback_query(call.id, "Account suspended.", show_alert=True)
+            alert("Account suspended.")
             return
 
         if data == "home":
             pending_flows.pop(uid, None)
             bot.edit_message_text(home_text(name, user, cfg), cid, mid, parse_mode="Markdown", reply_markup=main_menu_markup())
+            alert("", show_alert=False)
 
         elif data == "mine_hub":
             text, kb = build_mining_screen(uid, user, cfg, now)
             bot.edit_message_text(text, cid, mid, parse_mode="Markdown", reply_markup=kb)
+            alert("", show_alert=False)
 
         elif data == "mine_start":
             if user.get("mining_active") and now < float(user.get("mining_ends_at", 0) or 0):
-                bot.answer_callback_query(call.id, "Mining is already running!", show_alert=True)
+                alert("Mining is already running!")
                 return
             if not has_valid_mining_ads(user, cfg, now):
                 kb = InlineKeyboardMarkup()
                 kb.add(InlineKeyboardButton("📺 Watch Required Ad", web_app=WebAppInfo(url=webapp_url(uid, "mine_gate"))))
                 kb.add(InlineKeyboardButton("🔙 Back", callback_data="mine_hub"))
-                bot.answer_callback_query(call.id, "Watch the required ads first!", show_alert=True)
+                alert("Watch the required ads first!")
                 bot.edit_message_text("🔒 **Ad Required to Start Mining**", cid, mid, parse_mode="Markdown", reply_markup=kb)
                 return
             ends_at = now + int(cfg.get("mining_hours", 24) or 24) * 3600
             users_col.update_one({"_id": uid}, {"$set": {"mining_active": True, "mining_started_at": now, "mining_ends_at": ends_at, "mining_ads_done": 0, "mining_ads_unlocked_until": 0}})
             user.update({"mining_active": True, "mining_started_at": now, "mining_ends_at": ends_at, "mining_ads_done": 0, "mining_ads_unlocked_until": 0})
-            bot.answer_callback_query(call.id, "⛏️ Mining started!")
+            alert("⛏️ Mining started!")
             text, kb = build_mining_screen(uid, user, cfg, now)
             bot.edit_message_text(text, cid, mid, parse_mode="Markdown", reply_markup=kb)
 
         elif data == "mine_claim":
             if not user.get("mining_active") or now < float(user.get("mining_ends_at", 0) or 0):
-                bot.answer_callback_query(call.id, "Mining timer is not finished yet.", show_alert=True)
+                alert("Mining timer is not finished yet.")
                 return
             reward = int(cfg["mining_reward"])
             res = users_col.update_one(
@@ -609,12 +627,12 @@ def on_callback(call):
                 {"$inc": {"balance": reward, "total_earned": reward, "completed_minings_count": 1}, "$set": {"mining_active": False, "mining_started_at": 0, "mining_ends_at": 0}},
             )
             if res.modified_count == 0:
-                bot.answer_callback_query(call.id, "Already claimed.", show_alert=True)
+                alert("Already claimed.")
                 return
             log_activity(uid, "mining", f"Mining cycle claim (+{reward})", coins=reward)
             try_verify_referral(uid, cfg)
             user.update({"mining_active": False, "mining_started_at": 0, "mining_ends_at": 0})
-            bot.answer_callback_query(call.id, f"✅ +{reward} coins claimed!", show_alert=True)
+            alert(f"✅ +{reward} coins claimed!")
             text, kb = build_mining_screen(uid, user, cfg, now)
             bot.edit_message_text(text, cid, mid, parse_mode="Markdown", reply_markup=kb)
 
@@ -632,6 +650,7 @@ def on_callback(call):
                     kb.add(InlineKeyboardButton(f"▶️ {label} ({rem}/{limit_hr})", web_app=WebAppInfo(url=webapp_url(uid, "ad", f"slot={slot['id']}"))))
             kb.add(InlineKeyboardButton("🔙 Back", callback_data="home"))
             bot.edit_message_text("\n".join(lines), cid, mid, parse_mode="Markdown", reply_markup=kb)
+            alert("", show_alert=False)
 
         elif data == "tasks_hub":
             active_tasks = list(tasks_col.find({"active": True}).limit(8))
@@ -676,41 +695,42 @@ def on_callback(call):
 
             kb.add(InlineKeyboardButton("🔙 Back", callback_data="home"))
             bot.edit_message_text("\n".join(lines), cid, mid, parse_mode="Markdown", reply_markup=kb)
+            alert("", show_alert=False)
 
         elif data.startswith("task_claim:"):
             tid = data.split(":", 1)[1]
             if not ObjectId.is_valid(tid) or task_claims_col.find_one({"user_id": uid, "task_id": tid}):
-                bot.answer_callback_query(call.id, "Already claimed or invalid.", show_alert=True)
+                alert("Already claimed or invalid.")
                 return
             task = tasks_col.find_one({"_id": ObjectId(tid), "active": True})
             if not task:
-                bot.answer_callback_query(call.id, "Task inactive.", show_alert=True)
+                alert("Task inactive.")
                 return
 
             t_type = normalize_task_type(task)
             if t_type == "channel":
                 tg_channel = extract_tg_username(task.get("url", ""))
                 if not tg_channel:
-                    bot.answer_callback_query(call.id, "Valid public t.me channel URL required.", show_alert=True)
+                    alert("Valid public t.me channel URL required.")
                     return
                 try:
                     member = bot.get_chat_member(tg_channel, uid)
                     if member.status not in ["member", "administrator", "creator"]:
-                        bot.answer_callback_query(call.id, f"Pehle {tg_channel} join karein!", show_alert=True)
+                        alert(f"Please join {tg_channel} first!")
                         return
                 except Exception:
-                    bot.answer_callback_query(call.id, "Membership verify nahi ho paayi. Bot ko channel me admin banayein.", show_alert=True)
+                    alert("Could not verify membership. Make sure the bot is an admin in the channel.")
                     return
             else:
                 stay_sec = int(task.get("min_stay_sec", TASK_DEFAULT_STAY_SEC) or TASK_DEFAULT_STAY_SEC)
                 start_doc = task_starts_col.find_one({"user_id": uid, "task_id": tid})
                 started_at = float((start_doc or {}).get("started_at", 0) or 0)
                 if not started_at:
-                    bot.answer_callback_query(call.id, "Pehle task link open karein, phir Refresh dabayein.", show_alert=True)
+                    alert("Please open the task link first, then tap Refresh.")
                     return
                 elapsed = now - started_at
                 if elapsed < stay_sec:
-                    bot.answer_callback_query(call.id, f"Criteria complete nahi hua: {int(stay_sec - elapsed)}s aur ruken.", show_alert=True)
+                    alert(f"Criteria not met: stay {int(stay_sec - elapsed)}s more.")
                     return
 
             reward = int(task.get("reward", 0) or 0)
@@ -720,7 +740,7 @@ def on_callback(call):
             })
             users_col.update_one({"_id": uid}, {"$inc": {"balance": reward, "total_earned": reward, "completed_tasks_count": 1}})
             log_activity(uid, "task", f"Task verified ({t_type}): {task['title']}", coins=reward, meta={"task_id": tid})
-            bot.answer_callback_query(call.id, f"✅ +{reward} coins added!", show_alert=True)
+            alert(f"✅ +{reward} coins added!")
             bot.edit_message_text(f"✅ Task **'{escape_md(task['title'])}'** verified! **+{reward} coins**.", cid, mid, parse_mode="Markdown", reply_markup=back_home_markup())
 
         elif data == "daily_hub":
@@ -735,6 +755,7 @@ def on_callback(call):
             kb.add(InlineKeyboardButton("🔙 Back", callback_data="home"))
             status = f"🟢 Ready: **Day {next_day}/7 (+{next_reward} coins)**" if can else "⏳ Already claimed today."
             bot.edit_message_text(f"📅 **Daily Streak**\n{status}\n\n{chart}", cid, mid, parse_mode="Markdown", reply_markup=kb)
+            alert("", show_alert=False)
 
         elif data == "refer_hub":
             uname = bot.get_me().username
@@ -747,6 +768,7 @@ def on_callback(call):
                 f"• Verified: **{user.get('refers_count', 0)}** • Waiting: **{user.get('pending_refers_count', 0)}**",
                 cid, mid, parse_mode="Markdown", reply_markup=back_home_markup(),
             )
+            alert("", show_alert=False)
 
         elif data == "wallet_hub":
             pending_flows.pop(uid, None)
@@ -763,25 +785,27 @@ def on_callback(call):
                 f"Coins: **{user['balance']}** (≈ ₹{est_inr:.2f})\nPending: **₹{user.get('pending_inr', 0):.2f}** • Approved: **₹{user.get('approved_inr', 0):.2f}**",
                 cid, mid, parse_mode="Markdown", reply_markup=kb,
             )
+            alert("", show_alert=False)
 
         elif data == "exchange_start":
             min_coins = int(cfg["min_exchange_coins"])
             if user["balance"] < min_coins:
-                bot.answer_callback_query(call.id, f"Minimum {min_coins} coins required!", show_alert=True)
+                alert(f"Minimum {min_coins} coins required!")
                 return
             pending_flows[uid] = {"step": "exchange_coins"}
             bot.edit_message_text(f"🔄 **Exchange Coins**\nAvailable: **{user['balance']}** • Min: **{min_coins}**\nSend coin amount:", cid, mid, parse_mode="Markdown", reply_markup=back_home_markup())
+            alert("", show_alert=False)
 
         elif data in ("withdraw_menu", "withdraw_verify_join"):
             min_wd = int(cfg.get("min_withdraw_inr", 10) or 10)
             ok_sub, missing = is_subscribed_dynamic(uid, cfg)
             if not ok_sub:
                 if data == "withdraw_verify_join":
-                    bot.answer_callback_query(call.id, "Please join all required channels first.", show_alert=True)
+                    alert("Please join all required channels first.")
                 render_withdraw_channel_gate(cid, mid, missing)
                 return
             if int(user.get("approved_inr", 0)) < min_wd:
-                bot.answer_callback_query(call.id, f"Need at least ₹{min_wd} approved balance!", show_alert=True)
+                alert(f"Need at least ₹{min_wd} approved balance!")
                 return
             kb = InlineKeyboardMarkup(row_width=2)
             kb.add(
@@ -791,6 +815,7 @@ def on_callback(call):
                 InlineKeyboardButton("🔙 Back", callback_data="wallet_hub"),
             )
             bot.edit_message_text(f"💸 **Select Withdrawal Method**\nApproved: **₹{user['approved_inr']:.2f}** (Whole ₹ only)", cid, mid, parse_mode="Markdown", reply_markup=kb)
+            alert("", show_alert=False)
 
         elif data.startswith("wd_method:"):
             min_wd = int(cfg.get("min_withdraw_inr", 10) or 10)
@@ -799,18 +824,16 @@ def on_callback(call):
                 render_withdraw_channel_gate(cid, mid, missing)
                 return
             if int(user.get("approved_inr", 0)) < min_wd:
-                bot.answer_callback_query(call.id, "Threshold not met.", show_alert=True)
+                alert("Threshold not met.")
                 return
             method = data.split(":", 1)[1]
             pending_flows[uid] = {"step": "wd_address", "method": method}
             bot.edit_message_text(f"💸 **{method} Withdrawal**\nEnter your **{method}** ID/address:", cid, mid, parse_mode="Markdown", reply_markup=back_home_markup())
+            alert("", show_alert=False)
 
     except Exception as e:
         print(f"[on_callback error] uid={uid} data={data}: {e}")
-        try:
-            bot.answer_callback_query(call.id, f"Error: {str(e)[:120]}", show_alert=True)
-        except Exception:
-            pass
+        alert(f"Error: {str(e)[:120]}")
 
 
 @bot.message_handler(func=lambda m: m.from_user and m.from_user.id in pending_flows and not (m.text or "").startswith("/"))
@@ -929,6 +952,9 @@ def api_app_state():
     return jsonify({
         "balance": user["balance"], "cooldown": cfg["ad_cooldown_seconds"],
         "ad_gap_seconds": cfg["ad_gap_timer_sec"], "min_dwell_seconds": cfg["min_ad_dwell_sec"],
+        "mining_ads_enabled": bool(cfg.get("mining_ads_enabled", True)),
+        "monetag_zone_id": cfg.get("monetag_zone_id", "12534890"),
+        "daily_ad_url": cfg.get("daily_ad_url") or slot["ad_url"],
         "mining_ad_urls": cfg["mining_ad_urls"], "slot_id": slot["id"], "slot_title": slot["title"],
         "slot_reward": slot["reward"], "slot_ad_url": slot["ad_url"], "slot_used": used,
         "slot_remaining": rem, "slot_limit": limit_hr, "slot_reset_in": max(0, int(reset_at - now)),
@@ -971,7 +997,8 @@ def api_app_complete():
     sess = ad_sessions_col.find_one({"_id": session_id, "uid": uid, "used": False})
     if not sess:
         return jsonify({"error": "Invalid or expired ad session"}), 400
-    if (now - float(sess.get("started_at", 0))) < (int(cfg["min_ad_dwell_sec"]) + int(cfg["ad_gap_timer_sec"])):
+    mining_bypass = (mode == "mine_gate" and not bool(cfg.get("mining_ads_enabled", True)))
+    if not mining_bypass and (now - float(sess.get("started_at", 0))) < (int(cfg["min_ad_dwell_sec"]) + int(cfg["ad_gap_timer_sec"])):
         return jsonify({"error": "Ad was closed too early. Watch the full ad first."}), 400
     if not ad_sessions_col.find_one_and_update({"_id": session_id, "uid": uid, "used": False}, {"$set": {"used": True, "completed_at": now}}):
         return jsonify({"error": "Ad session already used"}), 400
@@ -1013,7 +1040,9 @@ def api_app_complete():
 # ================= ADMIN API =================
 def auth_ok():
     secret = request.headers.get("X-Admin-Secret") or request.args.get("secret") or (request.json or {}).get("secret")
-    return secret == ADMIN_SECRET
+    if not secret:
+        return False
+    return hmac.compare_digest(str(secret), str(ADMIN_SECRET))
 
 
 @app.route("/", methods=["GET"])
@@ -1108,9 +1137,13 @@ def admin_settings():
     for k in int_keys:
         if k in d and str(d[k]).lstrip("-").isdigit():
             updates[k] = max(1 if k in ("mining_hours", "coin_to_inr_rate", "ads_per_slot_per_hour") else 0, int(d[k]))
-    for b in ("maintenance", "ref_verify_require_both"):
+    for b in ("maintenance", "ref_verify_require_both", "mining_ads_enabled"):
         if b in d:
             updates[b] = bool(d[b])
+    if "monetag_zone_id" in d and str(d["monetag_zone_id"]).strip():
+        updates["monetag_zone_id"] = str(d["monetag_zone_id"]).strip()
+    if "daily_ad_url" in d and is_valid_http_url(str(d["daily_ad_url"])):
+        updates["daily_ad_url"] = str(d["daily_ad_url"]).strip()
     if "required_channels" in d:
         raw_ch = d["required_channels"]
         if isinstance(raw_ch, str):
