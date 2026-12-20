@@ -227,13 +227,21 @@ def on_callback(call):
 
     elif data == "mine_hub":
         kb = InlineKeyboardMarkup()
-        kb.add(InlineKeyboardButton("⚡ Open Mining Rig", web_app=WebAppInfo(url=webapp_url(uid, "mine"))))
+        if user.get("mining_active") and now < user.get("mining_ends_at", 0):
+            status = "Running"
+            btn_label = "⏱️ View Live Mining"
+        elif user.get("mining_active"):
+            status = "Ready to Claim"
+            btn_label = "🎁 Claim Mining Reward"
+        else:
+            status = "Idle (Ad Required)"
+            btn_label = "⛏️ Start Mining (Watch Ad)"
+
+        kb.add(InlineKeyboardButton(btn_label, web_app=WebAppInfo(url=webapp_url(uid, "mine"))))
         kb.add(InlineKeyboardButton("🔙 Main Menu", callback_data="home"))
-        status = "Running" if (user.get("mining_active") and now < user.get("mining_ends_at", 0)) else (
-            "Ready to Claim" if user.get("mining_active") else "Idle"
-        )
+
         bot.edit_message_text(
-            f"⛏️ **Mining Rig**\n\nStatus: **{status}**\nCycle Reward: **+{cfg['mining_reward']} coins**\n\nOpen the Mining Rig to watch the live second-by-second timer and start/claim automatically.",
+            f"⛏️ **Mining Rig**\n\nStatus: **{status}**\nCycle Reward: **+{cfg['mining_reward']} coins**\n\nOpen the Mining Rig to watch the required ad, start your 1-hour cycle, and track the live second-by-second timer.",
             cid, mid, parse_mode="Markdown", reply_markup=kb
         )
 
