@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Mining Rig</title>
+  <title>Ad Verification</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <style>
     * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
@@ -21,46 +21,37 @@
       font-size: 12px; font-weight: 600; margin-bottom: 12px;
       background: rgba(56, 189, 248, 0.12); color: #38bdf8;
     }
-    .badge.active { background: rgba(34, 197, 94, 0.15); color: #4ade80; }
-    h2 { margin: 0 0 6px; font-size: 21px; }
-    .sub { color: #94a3b8; font-size: 13px; margin-bottom: 16px; }
-    .rig-box {
+    h2 { margin: 0 0 6px; font-size: 20px; }
+    .sub { color: #94a3b8; font-size: 13px; margin-bottom: 14px; }
+    .box {
       background: #0b1120; border: 1px solid #1e293b; border-radius: 14px;
-      padding: 18px; margin: 14px 0;
+      padding: 16px; margin: 12px 0;
     }
     .timer {
-      font-size: 36px; font-weight: 700; letter-spacing: 2px;
-      color: #38bdf8; margin: 6px 0; font-variant-numeric: tabular-nums;
+      font-size: 34px; font-weight: 700; color: #38bdf8;
+      font-variant-numeric: tabular-nums; margin: 6px 0;
     }
-    .timer.running { color: #4ade80; }
-    .bar-wrap {
-      width: 100%; height: 10px; background: #1e293b;
-      border-radius: 99px; overflow: hidden; margin-top: 12px;
-    }
-    .bar {
-      height: 100%; width: 0%;
-      background: linear-gradient(90deg, #38bdf8, #22c55e);
-      transition: width 0.4s linear;
-    }
+    .bar-wrap { width: 100%; height: 9px; background: #1e293b; border-radius: 99px; overflow: hidden; }
+    .bar { height: 100%; width: 0%; background: linear-gradient(90deg, #38bdf8, #22c55e); transition: width 0.35s linear; }
     button {
       width: 100%; padding: 13px; border: 0; border-radius: 12px;
       font-size: 15px; font-weight: 600; background: #2563eb; color: #fff;
       cursor: pointer; margin-top: 10px;
     }
-    button.start { background: #16a34a; }
+    button.ok { background: #16a34a; }
     button:disabled { opacity: 0.55; cursor: not-allowed; }
     .status { margin-top: 12px; font-size: 13px; color: #cbd5e1; min-height: 18px; }
   </style>
 </head>
 <body>
   <div class="card">
-    <div class="badge" id="badge">IDLE</div>
-    <h2 id="title">Mining Rig</h2>
-    <div class="sub" id="subtitle">Loading server status...</div>
+    <div class="badge" id="badge">AD GATE</div>
+    <h2 id="title">Loading...</h2>
+    <div class="sub" id="subtitle">Syncing with server</div>
 
-    <div class="rig-box">
-      <div id="rigLabel" style="font-size:12px; color:#94a3b8;">REQUIRED AD STEP</div>
-      <div class="timer" id="timer">00:00:00</div>
+    <div class="box">
+      <div id="stepText" style="font-size:12px; color:#94a3b8;">Step 1 of 2</div>
+      <div class="timer" id="timer">00:10</div>
       <div class="bar-wrap"><div class="bar" id="bar"></div></div>
     </div>
 
@@ -74,61 +65,31 @@
 
     const params = new URLSearchParams(window.location.search);
     const uid = params.get("uid");
-    const mode = params.get("mode") || "mine";
+    const mode = params.get("mode") || "ad";
     const slot = params.get("slot") || "slot_1";
 
     const badgeEl = document.getElementById("badge");
     const titleEl = document.getElementById("title");
     const subEl = document.getElementById("subtitle");
-    const rigLabel = document.getElementById("rigLabel");
+    const stepEl = document.getElementById("stepText");
     const timerEl = document.getElementById("timer");
     const barEl = document.getElementById("bar");
     const btnEl = document.getElementById("actionBtn");
     const statusEl = document.getElementById("status");
 
-    function fmt(sec) {
-      sec = Math.max(0, Math.floor(sec));
-      const h = String(Math.floor(sec / 3600)).padStart(2, "0");
-      const m = String(Math.floor((sec % 3600) / 60)).padStart(2, "0");
-      const s = String(sec % 60).padStart(2, "0");
-      return `${h}:${m}:${s}`;
-    }
+    let state = null;
+    let adIndex = 0;
+    let waitingReturn = false;
 
-    async function complete(actionMode) {
-      btnEl.disabled = true;
-      statusEl.textContent = "Syncing with server...";
-      const res = await fetch("/api/app/complete", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ uid, mode: actionMode, slot })
-      });
-      const data = await res.json();
-      if (res.ok) {
-        statusEl.style.color = "#4ade80";
-        statusEl.textContent = data.message || "Success!";
-        if (actionMode === "mine_start") {
-          init(); // Start showing the live 1-hour timer right away
-          return;
-        }
-        btnEl.textContent = "Close Window";
-        btnEl.disabled = false;
-        btnEl.onclick = () => tg ? tg.close() : window.close();
-      } else {
-        statusEl.style.color = "#f87171";
-        statusEl.textContent = data.error || "Something went wrong";
-      }
-    }
-
-    function runManualAd(seconds, onDone) {
+    function runTimer(seconds, label, onDone) {
       btnEl.disabled = true;
       let left = seconds;
-      rigLabel.textContent = "VERIFYING AD SESSION";
-      timerEl.textContent = `00:00:${String(left).padStart(2, "0")}`;
+      stepEl.textContent = label;
+      timerEl.textContent = `00:${String(left).padStart(2, "0")}`;
       barEl.style.width = "0%";
-      statusEl.textContent = "Keep this screen open until the timer ends.";
       const iv = setInterval(() => {
         left -= 1;
-        timerEl.textContent = `00:00:${String(Math.max(0, left)).padStart(2, "0")}`;
+        timerEl.textContent = `00:${String(Math.max(0, left)).padStart(2, "0")}`;
         barEl.style.width = `${((seconds - left) / seconds) * 100}%`;
         if (left <= 0) {
           clearInterval(iv);
@@ -137,82 +98,98 @@
       }, 1000);
     }
 
-    async function init() {
-      const res = await fetch(`/api/app/state?uid=${uid}`);
-      const st = await res.json();
-      const cd = st.cooldown || 10;
+    function openExternalAd(url) {
+      if (tg && tg.openLink) {
+        tg.openLink(url);
+      } else {
+        window.open(url, "_blank", "noopener,noreferrer");
+      }
+    }
 
-      if (mode === "mine") {
-        titleEl.textContent = "⛏️ Mining Rig";
-        if (st.mining_active) {
-          let left = Math.floor(st.mining_ends_at - st.server_time);
-          badgeEl.textContent = "MINING ACTIVE";
-          badgeEl.classList.add("active");
-          timerEl.classList.add("running");
-          rigLabel.textContent = "TIME REMAINING";
-          subEl.textContent = `Cycle reward: +${st.mining_reward} coins`;
+    async function postComplete(payloadMode) {
+      btnEl.disabled = true;
+      statusEl.textContent = "Verifying with server...";
+      const res = await fetch("/api/app/complete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ uid, mode: payloadMode, slot })
+      });
+      const data = await res.json();
+      if (res.ok) {
+        statusEl.style.color = "#4ade80";
+        statusEl.textContent = data.message || "Verified!";
+        btnEl.textContent = "Back to Bot";
+        btnEl.className = "ok";
+        btnEl.disabled = false;
+        btnEl.onclick = () => tg ? tg.close() : window.close();
+      } else {
+        statusEl.style.color = "#f87171";
+        statusEl.textContent = data.error || "Error";
+      }
+    }
 
-          if (left <= 0) {
-            timerEl.textContent = "00:00:00";
-            barEl.style.width = "100%";
-            btnEl.textContent = "🎁 Claim Mining Reward";
-            btnEl.className = "start";
-            btnEl.disabled = false;
-            btnEl.onclick = () => complete("mine_claim");
-          } else {
-            btnEl.textContent = "Mining in progress...";
-            btnEl.disabled = true;
-            const total = 3600;
-            const iv = setInterval(() => {
-              left -= 1;
-              timerEl.textContent = fmt(left);
-              barEl.style.width = `${Math.min(100, ((total - left) / total) * 100)}%`;
-              if (left <= 0) {
-                clearInterval(iv);
-                btnEl.textContent = "🎁 Claim Mining Reward";
-                btnEl.className = "start";
-                btnEl.disabled = false;
-                btnEl.onclick = () => complete("mine_claim");
-              }
-            }, 1000);
-          }
-        } else {
-          badgeEl.textContent = "AD REQUIRED";
-          badgeEl.classList.remove("active");
-          timerEl.classList.remove("running");
-          subEl.textContent = `Watch 1 required ad to unlock your 1-hour cycle (+${st.mining_reward} coins)`;
-          rigLabel.textContent = "STEP 1 OF 2";
-          timerEl.textContent = `00:00:${String(cd).padStart(2, "0")}`;
-          barEl.style.width = "0%";
-          btnEl.textContent = "▶️ Watch Required Ad";
-          btnEl.disabled = false;
-          btnEl.onclick = () => {
-            runManualAd(cd, () => {
-              statusEl.textContent = "Ad complete! Tap below to start mining.";
-              rigLabel.textContent = "STEP 2 OF 2";
-              btnEl.textContent = "⚡ Start 1-Hour Mining";
-              btnEl.className = "start";
-              btnEl.disabled = false;
-              btnEl.onclick = () => complete("mine_start");
-            });
-          };
+    function setupMiningGate() {
+      const urls = state.mining_ad_urls || ["https://example.com/ad1", "https://example.com/ad2"];
+      const gap = state.ad_gap_seconds || 10;
+      titleEl.textContent = "⛏️ Mining Ad Gate";
+      subEl.textContent = "Complete Ad 1 → 10s timer → Ad 2 to unlock mining";
+
+      function showAdStep() {
+        const num = adIndex + 1;
+        stepEl.textContent = `Required Ad ${num} of 2`;
+        timerEl.textContent = `00:${String(gap).padStart(2, "0")}`;
+        btnEl.textContent = `▶️ Open Ad ${num}`;
+        btnEl.disabled = false;
+        btnEl.onclick = () => {
+          waitingReturn = true;
+          openExternalAd(urls[adIndex % urls.length]);
+          statusEl.textContent = "Ad opened. Close or return to start 10s timer...";
+        };
+      }
+
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden && waitingReturn && mode === "mine_gate") {
+          waitingReturn = false;
+          runTimer(gap, `Verifying Ad ${adIndex + 1} (10s)`, () => {
+            adIndex += 1;
+            if (adIndex < 2) {
+              statusEl.textContent = "Ad 1 verified! Now watch Ad 2.";
+              showAdStep();
+            } else {
+              postComplete("mine_gate");
+            }
+          });
         }
+      });
+
+      showAdStep();
+    }
+
+    async function init() {
+      const res = await fetch(`/api/app/state?uid=${uid}&slot=${encodeURIComponent(slot)}`);
+      state = await res.json();
+      const cd = state.cooldown || 10;
+
+      if (mode === "mine_gate") {
+        setupMiningGate();
       } else if (mode === "daily") {
         titleEl.textContent = "📅 Daily Streak";
-        badgeEl.textContent = "BONUS";
-        subEl.textContent = `Day ${st.streak + 1}/7 bonus`;
-        timerEl.textContent = `00:00:${String(cd).padStart(2, "0")}`;
-        btnEl.textContent = "▶️ Watch Ad & Claim Bonus";
+        subEl.textContent = `Day ${state.streak + 1}/7 bonus`;
+        btnEl.textContent = "▶️ Watch Ad & Claim";
         btnEl.disabled = false;
-        btnEl.onclick = () => runManualAd(cd, () => complete("daily"));
+        btnEl.onclick = () => {
+          if (state.slot_ad_url) openExternalAd(state.slot_ad_url);
+          runTimer(cd, "Claiming Daily Bonus", () => postComplete("daily"));
+        };
       } else {
         titleEl.textContent = "📺 Video Reward";
-        badgeEl.textContent = "AD SLOT";
-        subEl.textContent = "Tap below to watch — coins credit automatically after timer";
-        timerEl.textContent = `00:00:${String(cd).padStart(2, "0")}`;
-        btnEl.textContent = "▶️ Watch Ad Now";
+        subEl.textContent = "Coins credit automatically after timer";
+        btnEl.textContent = "▶️ Watch Ad";
         btnEl.disabled = false;
-        btnEl.onclick = () => runManualAd(cd, () => complete("ad"));
+        btnEl.onclick = () => {
+          if (state.slot_ad_url) openExternalAd(state.slot_ad_url);
+          runTimer(cd, "Crediting Coins", () => postComplete("ad"));
+        };
       }
     }
 
