@@ -27,17 +27,18 @@ MINING_DURATION_SEC = 3600       # Exact 1 hour
 REQUIRED_MINING_ADS = 2          # 2 ads required before starting mining
 MINING_AD_WINDOW_SEC = 3600      # Ad unlock valid for 1 hour
 AD_GAP_TIMER_SEC = 10            # 10s timer between Ad 1 and Ad 2
+ADS_PER_SLOT_PER_HOUR = 5        # 5 chances per slot per user per hour
 COIN_TO_INR_RATE = 100           # 100 coins = ₹1 (1000 coins = ₹10)
 
 AD_SLOTS = [
-    {"id": "slot_1", "title": "Watch & Earn +20 Coins", "reward": 20, "ad_url": "https://example.com/ad1"},
-    {"id": "slot_2", "title": "Watch & Earn +25 Coins", "reward": 25, "ad_url": "https://example.com/ad2"},
-    {"id": "slot_3", "title": "Watch & Earn +15 Coins", "reward": 15, "ad_url": "https://example.com/ad3"},
+    {"id": "slot_1", "title": "Slot 1 (+50 Coins)", "reward": 50, "ad_url": "https://example.com/ad1"},
+    {"id": "slot_2", "title": "Slot 2 (+25 Coins)", "reward": 25, "ad_url": "https://example.com/ad2"},
+    {"id": "slot_3", "title": "Slot 3 (+15 Coins)", "reward": 15, "ad_url": "https://example.com/ad3"},
 ]
 
 MINING_AD_URLS = [
-    "https://example.com/mining-ad-1",  # Replace with Monetag / Direct Link 1
-    "https://example.com/mining-ad-2",  # Replace with Monetag / Direct Link 2
+    "https://example.com/mining-ad-1",
+    "https://example.com/mining-ad-2",
 ]
 
 STREAK_REWARDS = {
@@ -49,7 +50,7 @@ DEFAULT_SETTINGS = {
     "refer_reward": 150,
     "mining_reward": 30,
     "min_exchange_coins": 1000,
-    "max_ads_per_hour": 6,
+    "max_ads_per_hour": 15,
     "ad_cooldown_seconds": 10,
     "maintenance": False,
 }
@@ -66,6 +67,9 @@ tasks_col = db["tasks"]
 task_claims_col = db["task_claims"]
 exchanges_col = db["exchanges"]
 settings_col = db["settings"]
+
+# Pending interactive flows (in-memory per user; no saved UPI/ID in DB)
+pending_flows = {}
 
 
 def get_settings():
@@ -126,9 +130,8 @@ def get_user(user_id, name="", username="", referred_by=None):
             "total_exchanged": 0,
             "refers_count": 0,
             "ads_watched_total": 0,
-            "ads_this_hour": 0,
-            "ad_hour_reset": time.time(),
-            "last_ad_time": 0,
+            "ad_slot_counts": {},
+            "ad_slot_resets": {},
             "mining_active": False,
             "mining_started_at": 0,
             "mining_ends_at": 0,
@@ -146,6 +149,25 @@ def get_user(user_id, name="", username="", referred_by=None):
         users_col.update_one({"_id": user_id}, {"$set": {"ref_code": ref_code}})
         user["ref_code"] = ref_code
     return user
+
+
+def get_slot_quota(user: dict, slot_id: str, now: float):
+    counts = dict(user.get("ad_slot_counts") or {})
+    resets = dict(user.get("ad_slot_resets") or {})
+    reset_at = float(resets.get(slot_id, 0) or 0)
+    used = int(counts.get(slot_id, 0) or 0)
+
+    if reset_at <= now:
+        used = 0
+        reset_at = now + 3600
+        counts[slot_id] = 0
+        resets[slot_id] = reset_at
+        users_col.update_one(
+            {"_id": user["_id"]},
+            {"$set": {f"ad_slot_counts.{slot_id}": 0, f"ad_slot_resets.{slot_id}": reset_at}},
+        )
+    remaining = max(0, ADS_PER_SLOT_PER_HOUR - used)
+    return used, remaining, reset_at
 
 
 def is_subscribed(user_id):
@@ -234,27 +256,21 @@ def build_mining_screen(uid: int, user: dict, reward: int, now: float):
             "Flow: **Ad 1 → 10s Timer → Ad 2 → Unlock Mining**\n\n"
             "Watch the required ads first, then start your 1-hour mining rig."
         )
-        kb.add(
-            InlineKeyboardButton(
-                "📺 Watch Required Ad",
-                web_app=WebAppInfo(url=webapp_url(uid, "mine_gate")),
-            )
-        )
+        kb.add(InlineKeyboardButton("📺 Watch Required Ad", web_app=WebAppInfo(url=webapp_url(uid, "mine_gate"))))
         kb.add(InlineKeyboardButton("⚡ Start Mining", callback_data="mine_start"))
 
     kb.add(InlineKeyboardButton("🔙 Back", callback_data="home"))
     return text, kb
 
 
-# ================= CLEAN ONBOARDING (NO RATE) =================
 def home_text(name: str, user: dict) -> str:
     return (
         f"Hello **{name}**! 👋\n\n"
         f"Welcome to your personal reward hub.\n\n"
         f"⛏️ **Mining:** 1-hour in-bot cycle with live status bar.\n"
-        f"📺 **Watch Ads:** Short sessions with automatic coin credit.\n"
+        f"📺 **Watch Ads:** 5 chances per slot every hour (per user).\n"
         f"🎯 **Tasks:** Complete quick partner campaigns for bonuses.\n"
-        f"📅 **Daily Streak:** Keep your 7-day streak alive for mega drops.\n"
+        f"📅 **Daily Streak:** Day 1 → Day 7 cycle, then auto-reset.\n"
         f"👥 **Refer & Earn:** Share your unique code `{user['ref_code']}`.\n"
         f"💰 **Wallet:** View rates, exchange coins & withdraw payouts."
     )
@@ -283,6 +299,18 @@ def back_home_markup():
     return kb
 
 
+def get_next_streak_day(user: dict, now: float) -> int:
+    last_t = float(user.get("last_daily_time", 0) or 0)
+    cur = int(user.get("streak", 0) or 0)
+    if last_t == 0:
+        return 1
+    if (now - last_t) > 172800:
+        return 1
+    if cur >= 7:
+        return 1
+    return cur + 1
+
+
 @bot.message_handler(commands=["start"])
 def cmd_start(message):
     cfg = get_settings()
@@ -302,6 +330,7 @@ def cmd_start(message):
                 referred_by = ref_doc["_id"]
 
     user = get_user(uid, name, username, referred_by)
+    pending_flows.pop(uid, None)
     if user.get("banned"):
         bot.send_message(message.chat.id, "⛔ Account suspended.")
         return
@@ -334,6 +363,7 @@ def on_callback(call):
     now = time.time()
 
     if data == "home":
+        pending_flows.pop(uid, None)
         bot.edit_message_text(home_text(name, user), cid, mid, parse_mode="Markdown", reply_markup=main_menu_markup())
 
     elif data == "mine_hub":
@@ -344,50 +374,22 @@ def on_callback(call):
         if user.get("mining_active") and now < float(user.get("mining_ends_at", 0) or 0):
             bot.answer_callback_query(call.id, "Mining is already running!", show_alert=True)
             return
-
         if not has_valid_mining_ads(user, now):
             kb = InlineKeyboardMarkup()
-            kb.add(
-                InlineKeyboardButton(
-                    "📺 Watch Required Ad",
-                    web_app=WebAppInfo(url=webapp_url(uid, "mine_gate")),
-                )
-            )
+            kb.add(InlineKeyboardButton("📺 Watch Required Ad", web_app=WebAppInfo(url=webapp_url(uid, "mine_gate"))))
             kb.add(InlineKeyboardButton("🔙 Back", callback_data="mine_hub"))
-            bot.answer_callback_query(
-                call.id,
-                "Ad required! Please watch the required ads first before starting mining.",
-                show_alert=True,
-            )
+            bot.answer_callback_query(call.id, "Ad required! Please watch the required ads first before starting mining.", show_alert=True)
             bot.edit_message_text(
-                "🔒 **Ad Required to Start Mining**\n\n"
-                "Please watch the required ads first before starting mining. "
-                "Once both ads and the 10-second timer complete, you can start your 1-hour cycle.",
-                cid,
-                mid,
-                parse_mode="Markdown",
-                reply_markup=kb,
+                "🔒 **Ad Required to Start Mining**\n\nPlease watch the required ads first before starting mining.",
+                cid, mid, parse_mode="Markdown", reply_markup=kb,
             )
             return
-
         ends_at = now + MINING_DURATION_SEC
         users_col.update_one(
             {"_id": uid},
-            {
-                "$set": {
-                    "mining_active": True,
-                    "mining_started_at": now,
-                    "mining_ends_at": ends_at,
-                    "mining_ads_done": 0,
-                    "mining_ads_unlocked_until": 0,
-                }
-            },
+            {"$set": {"mining_active": True, "mining_started_at": now, "mining_ends_at": ends_at, "mining_ads_done": 0, "mining_ads_unlocked_until": 0}},
         )
-        user["mining_active"] = True
-        user["mining_started_at"] = now
-        user["mining_ends_at"] = ends_at
-        user["mining_ads_done"] = 0
-        user["mining_ads_unlocked_until"] = 0
+        user.update({"mining_active": True, "mining_started_at": now, "mining_ends_at": ends_at, "mining_ads_done": 0, "mining_ads_unlocked_until": 0})
         bot.answer_callback_query(call.id, "⛏️ 1-hour mining started!")
         text, kb = build_mining_screen(uid, user, cfg["mining_reward"], now)
         bot.edit_message_text(text, cid, mid, parse_mode="Markdown", reply_markup=kb)
@@ -404,34 +406,30 @@ def on_callback(call):
         if res.modified_count == 0:
             bot.answer_callback_query(call.id, "Already claimed.", show_alert=True)
             return
-        user["mining_active"] = False
-        user["mining_started_at"] = 0
-        user["mining_ends_at"] = 0
+        user.update({"mining_active": False, "mining_started_at": 0, "mining_ends_at": 0})
         bot.answer_callback_query(call.id, f"✅ +{reward} coins claimed!", show_alert=True)
         text, kb = build_mining_screen(uid, user, reward, now)
         bot.edit_message_text(text, cid, mid, parse_mode="Markdown", reply_markup=kb)
 
     elif data == "ads_hub":
-        if now - user.get("ad_hour_reset", 0) >= 3600:
-            users_col.update_one({"_id": uid}, {"$set": {"ads_this_hour": 0, "ad_hour_reset": now}})
-            user["ads_this_hour"] = 0
-
-        limit = cfg["max_ads_per_hour"]
-        left_hr = max(0, limit - user["ads_this_hour"])
         kb = InlineKeyboardMarkup()
-        if left_hr > 0:
-            for slot in AD_SLOTS:
+        lines = [
+            "📺 **Watch Ads (Per-User Hourly Slots)**\n",
+            "Each slot gives **5 chances per hour** for your account only. "
+            "Every completed ad credits coins immediately, and after 5/5 it resets after 1 hour.\n",
+        ]
+        for slot in AD_SLOTS:
+            used, rem, reset_at = get_slot_quota(user, slot["id"], now)
+            lines.append(f"• **{slot['title']}** — `{rem}/{ADS_PER_SLOT_PER_HOUR}` left (resets in {format_duration(reset_at - now)})")
+            if rem > 0:
                 kb.add(
                     InlineKeyboardButton(
-                        f"▶️ {slot['title']}",
+                        f"▶️ {slot['title']} ({rem}/{ADS_PER_SLOT_PER_HOUR})",
                         web_app=WebAppInfo(url=webapp_url(uid, "ad", f"slot={slot['id']}")),
                     )
                 )
         kb.add(InlineKeyboardButton("🔙 Back", callback_data="home"))
-        bot.edit_message_text(
-            f"📺 **Watch Ads ({left_hr}/{limit} left this hour)**\n\nPick any slot below. Once completed, coins credit automatically.",
-            cid, mid, parse_mode="Markdown", reply_markup=kb,
-        )
+        bot.edit_message_text("\n".join(lines), cid, mid, parse_mode="Markdown", reply_markup=kb)
 
     elif data == "tasks_hub":
         active_tasks = list(tasks_col.find({"active": True}).limit(6))
@@ -452,11 +450,8 @@ def on_callback(call):
 
     elif data.startswith("task_claim:"):
         tid = data.split(":", 1)[1]
-        if not ObjectId.is_valid(tid):
-            bot.answer_callback_query(call.id, "Invalid task.", show_alert=True)
-            return
-        if task_claims_col.find_one({"user_id": uid, "task_id": tid}):
-            bot.answer_callback_query(call.id, "Already claimed!", show_alert=True)
+        if not ObjectId.is_valid(tid) or task_claims_col.find_one({"user_id": uid, "task_id": tid}):
+            bot.answer_callback_query(call.id, "Already claimed or invalid.", show_alert=True)
             return
         task = tasks_col.find_one({"_id": ObjectId(tid), "active": True})
         if not task:
@@ -468,66 +463,56 @@ def on_callback(call):
         bot.edit_message_text(f"✅ Task **'{task['title']}'** completed! **+{task['reward']} coins**.", cid, mid, parse_mode="Markdown", reply_markup=back_home_markup())
 
     elif data == "daily_hub":
-        can = (now - user.get("last_daily_time", 0)) >= 86400
-        streak = user.get("streak", 0)
-        total_7d = sum(STREAK_REWARDS.values())
+        can = (now - float(user.get("last_daily_time", 0) or 0)) >= 86400
+        next_day = get_next_streak_day(user, now)
+        next_reward = STREAK_REWARDS[next_day]
         chart = "\n".join([f"Day {d}: **{STREAK_REWARDS[d]} coins**" for d in range(1, 8)])
         kb = InlineKeyboardMarkup()
         if can:
-            kb.add(InlineKeyboardButton("🎁 Watch & Claim Daily Bonus", web_app=WebAppInfo(url=webapp_url(uid, "daily"))))
+            kb.add(
+                InlineKeyboardButton(
+                    f"🎁 Claim {next_reward} Coins (Day {next_day}/7)",
+                    web_app=WebAppInfo(url=webapp_url(uid, "daily")),
+                )
+            )
         kb.add(InlineKeyboardButton("🔙 Back", callback_data="home"))
-        status = "🟢 Ready to claim today!" if can else "⏳ Already claimed today."
-        bot.edit_message_text(
-            f"📅 **Daily Streak (Day {streak}/7)**\n{status}\n\n{chart}\n\n🏆 Full 7-Day Total: **{total_7d} coins**",
-            cid, mid, parse_mode="Markdown", reply_markup=kb,
-        )
+        status = f"🟢 Ready: **Claim {next_reward} Coins** (Day {next_day}/7)" if can else "⏳ Already claimed today. After Day 7, your streak resets automatically."
+        bot.edit_message_text(f"📅 **Daily Streak**\n{status}\n\n{chart}", cid, mid, parse_mode="Markdown", reply_markup=kb)
 
     elif data == "refer_hub":
         uname = bot.get_me().username
         link = f"https://t.me/{uname}?start={user['ref_code']}"
         bot.edit_message_text(
-            f"👥 **Refer & Earn**\n\nYour Code: `{user['ref_code']}`\nInvite Link:\n`{link}`\n\n• Bonus: **+{cfg['refer_reward']} coins** per verified friend\n• Verified Referrals: **{user.get('refers_count', 0)}**",
+            f"👥 **Refer & Earn**\n\nYour Code: `{user['ref_code']}`\nInvite Link:\n`{link}`\n\n• Bonus: **+{cfg['refer_reward']} coins**\n• Verified Referrals: **{user.get('refers_count', 0)}**",
             cid, mid, parse_mode="Markdown", reply_markup=back_home_markup(),
         )
 
     elif data == "wallet_hub":
+        pending_flows.pop(uid, None)
         est_inr = user["balance"] / COIN_TO_INR_RATE
         min_coins = cfg["min_exchange_coins"]
         min_inr = min_coins / COIN_TO_INR_RATE
         kb = InlineKeyboardMarkup()
-        kb.add(InlineKeyboardButton(f"🔄 Exchange ({min_coins} → ₹{min_inr:.0f})", callback_data="exchange_now"))
+        kb.add(InlineKeyboardButton("🔄 Exchange", callback_data="exchange_start"))
         kb.add(InlineKeyboardButton("💸 Withdraw", callback_data="withdraw_menu"))
         kb.add(InlineKeyboardButton("🔙 Back", callback_data="home"))
         bot.edit_message_text(
             f"💰 **Wallet & Exchange**\n\n"
-            f"• Exchange Rate: **100 coins = ₹1** (**{min_coins} coins = ₹{min_inr:.0f}**)\n"
+            f"• Rate: **100 coins = ₹1** (Min Exchange: **{min_coins} coins = ₹{min_inr:.0f}**)\n"
             f"• Coins Balance: **{user['balance']}** (≈ ₹{est_inr:.2f})\n"
             f"• Pending Exchange: **₹{user.get('pending_inr', 0):.2f}**\n"
-            f"• Approved Balance: **₹{user.get('approved_inr', 0):.2f}**\n"
-            f"• Referrals: **{user['refers_count']}** | Ads Watched: **{user['ads_watched_total']}**",
+            f"• Approved Balance: **₹{user.get('approved_inr', 0):.2f}**",
             cid, mid, parse_mode="Markdown", reply_markup=kb,
         )
 
-    elif data == "exchange_now":
+    elif data == "exchange_start":
         min_coins = cfg["min_exchange_coins"]
         if user["balance"] < min_coins:
             bot.answer_callback_query(call.id, f"Minimum {min_coins} coins required to exchange!", show_alert=True)
             return
-        amt = user["balance"]
-        inr_val = round(amt / COIN_TO_INR_RATE, 2)
-        users_col.update_one({"_id": uid}, {"$set": {"balance": 0}, "$inc": {"pending_inr": inr_val, "total_exchanged": amt}})
-        exchanges_col.insert_one({
-            "user_id": uid,
-            "ref_code": user["ref_code"],
-            "name": user["name"],
-            "coins": amt,
-            "inr": inr_val,
-            "status": "pending",
-            "created_at": datetime.utcnow().isoformat(),
-        })
-        notify_admin(f"📩 **Exchange Request**\nUser: `{uid}` ({user['name']})\nCoins: **{amt}** → ₹{inr_val:.2f}")
+        pending_flows[uid] = {"step": "exchange_coins"}
         bot.edit_message_text(
-            f"📩 **Exchange Request Sent!**\n\nConverted: **{amt} coins → ₹{inr_val:.2f}**\nYour request is now **with Admin**. Within **24 hours**, it will be approved or rejected.",
+            f"🔄 **Exchange Coins**\n\nAvailable: **{user['balance']} coins**\nMinimum: **{min_coins} coins**\n\nSend how many coins you want to exchange (example: `{min_coins}`):",
             cid, mid, parse_mode="Markdown", reply_markup=back_home_markup(),
         )
 
@@ -537,91 +522,113 @@ def on_callback(call):
             kb = InlineKeyboardMarkup()
             for i, ch in enumerate(REQUIRED_CHANNELS, 1):
                 kb.add(InlineKeyboardButton(f"📢 Join Channel {i}", url=f"https://t.me/{ch.lstrip('@')}"))
-            kb.add(InlineKeyboardButton("🔙 Wallet", callback_data="wallet_hub"))
+            kb.add(InlineKeyboardButton("🔙 Back", callback_data="wallet_hub"))
             bot.edit_message_text("🔒 Please join our required channel(s) first to unlock withdrawals.", cid, mid, reply_markup=kb)
             return
-
-        if user.get("approved_inr", 0) < min_inr:
-            bot.answer_callback_query(
-                call.id,
-                f"Locked! You need at least ₹{min_inr:.0f} approved balance before withdrawing.",
-                show_alert=True,
-            )
+        if int(user.get("approved_inr", 0)) < int(min_inr):
+            bot.answer_callback_query(call.id, f"Threshold not met! You need at least ₹{min_inr:.0f} approved balance.", show_alert=True)
             return
-
-        kb = InlineKeyboardMarkup(row_width=3)
+        kb = InlineKeyboardMarkup(row_width=2)
         kb.add(
             InlineKeyboardButton("UPI", callback_data="wd_method:UPI"),
             InlineKeyboardButton("PayPal", callback_data="wd_method:PayPal"),
-            InlineKeyboardButton("USDT", callback_data="wd_method:USDT"),
+            InlineKeyboardButton("Crypto", callback_data="wd_method:CRYPTO"),
+            InlineKeyboardButton("🔙 Back", callback_data="wallet_hub"),
         )
-        kb.add(InlineKeyboardButton("🔙 Wallet", callback_data="wallet_hub"))
         bot.edit_message_text(
-            f"💸 **Choose Withdrawal Method**\n\nApproved Balance: **₹{user['approved_inr']:.2f}**\nMinimum Payout: **₹{min_inr:.0f}**",
+            f"💸 **Select Withdrawal Method**\n\nApproved Balance: **₹{user['approved_inr']:.2f}**\nWhole rupees only (no paise/decimals). Your details are never saved.",
             cid, mid, parse_mode="Markdown", reply_markup=kb,
         )
 
     elif data.startswith("wd_method:"):
+        min_inr = cfg["min_exchange_coins"] / COIN_TO_INR_RATE
+        if not is_subscribed(uid) or int(user.get("approved_inr", 0)) < int(min_inr):
+            bot.answer_callback_query(call.id, "Complete the threshold and required channel first.", show_alert=True)
+            return
         method = data.split(":", 1)[1]
+        pending_flows[uid] = {"step": "wd_address", "method": method}
         bot.edit_message_text(
-            f"💸 **{method} Withdrawal**\n\nSend your details in this format:\n`/withdraw {method} YOUR_ID_OR_ADDRESS`\n\nExample:\n`/withdraw UPI name@upi`",
+            f"💸 **{method} Withdrawal**\n\nEnter your **{method}** ID/address (not saved for future withdrawals):",
             cid, mid, parse_mode="Markdown", reply_markup=back_home_markup(),
         )
 
 
-@bot.message_handler(commands=["withdraw"])
-def cmd_withdraw(message):
-    cfg = get_settings()
+@bot.message_handler(func=lambda m: m.from_user and m.from_user.id in pending_flows and not (m.text or "").startswith("/"))
+def handle_pending_flow(message):
     uid = message.from_user.id
-    min_inr = cfg["min_exchange_coins"] / COIN_TO_INR_RATE
+    flow = pending_flows.get(uid)
+    if not flow:
+        return
+    cfg = get_settings()
     user = get_user(uid)
+    text = (message.text or "").strip()
 
-    if not is_subscribed(uid):
-        bot.reply_to(message, "🔒 Join our required channel(s) first to withdraw.")
-        return
+    if flow["step"] == "exchange_coins":
+        min_coins = cfg["min_exchange_coins"]
+        if not text.isdigit():
+            bot.reply_to(message, "❌ Enter a valid whole number of coins.")
+            return
+        amt = int(text)
+        if amt < min_coins or amt > user["balance"]:
+            bot.reply_to(message, f"❌ Enter between **{min_coins}** and **{user['balance']}** coins.", parse_mode="Markdown")
+            return
+        inr_val = round(amt / COIN_TO_INR_RATE, 2)
+        res = users_col.update_one(
+            {"_id": uid, "balance": {"$gte": amt}},
+            {"$inc": {"balance": -amt, "pending_inr": inr_val, "total_exchanged": amt}},
+        )
+        pending_flows.pop(uid, None)
+        if res.modified_count == 0:
+            bot.reply_to(message, "❌ Balance changed. Try again.")
+            return
+        exchanges_col.insert_one({
+            "user_id": uid, "ref_code": user["ref_code"], "name": user["name"],
+            "coins": amt, "inr": inr_val, "status": "pending", "created_at": datetime.utcnow().isoformat(),
+        })
+        notify_admin(f"📩 **Exchange Request**\nUser: `{uid}`\nCoins: **{amt}** → ₹{inr_val:.2f}")
+        bot.reply_to(message, f"📩 **Exchange Pending!** **{amt} coins → ₹{inr_val:.2f}** sent to admin (24h review).", parse_mode="Markdown")
 
-    if user.get("approved_inr", 0) < min_inr:
-        bot.reply_to(message, f"🔒 Withdrawal locked! Minimum approved balance required: **₹{min_inr:.0f}**.", parse_mode="Markdown")
-        return
+    elif flow["step"] == "wd_address":
+        if len(text) < 4:
+            bot.reply_to(message, "❌ Please enter a valid ID/address.")
+            return
+        pending_flows[uid] = {"step": "wd_amount", "method": flow["method"], "address": text}
+        max_whole = int(user.get("approved_inr", 0))
+        bot.reply_to(
+            message,
+            f"💵 Enter amount in **whole rupees only** (Max: **₹{max_whole}**).\nDecimals like `10.75` are not allowed.",
+            parse_mode="Markdown",
+        )
 
-    parts = message.text.split(maxsplit=2)
-    if len(parts) < 3:
-        bot.reply_to(message, "Usage: `/withdraw UPI|PayPal|USDT <address>`", parse_mode="Markdown")
-        return
-
-    method, address = parts[1].upper(), parts[2].strip()
-    if method not in ["UPI", "PAYPAL", "USDT"]:
-        bot.reply_to(message, "Supported methods: `UPI`, `PayPal`, `USDT`.", parse_mode="Markdown")
-        return
-
-    inr_amt = float(user["approved_inr"])
-    res = users_col.update_one(
-        {"_id": uid, "approved_inr": {"$gte": min_inr}},
-        {"$set": {"approved_inr": 0.0}},
-    )
-    if res.modified_count == 0:
-        bot.reply_to(message, "🔒 Balance check failed. Try again.")
-        return
-
-    exchanges_col.insert_one({
-        "user_id": uid,
-        "ref_code": user["ref_code"],
-        "name": user["name"],
-        "method": method,
-        "address": address,
-        "inr": inr_amt,
-        "status": "payout_pending",
-        "created_at": datetime.utcnow().isoformat(),
-    })
-    notify_admin(f"💸 **Withdrawal Request**\nUser: `{uid}` ({user['name']})\nMethod: **{method}**\nAmount: **₹{inr_amt:.2f}**\nAddress: `{address}`")
-    bot.reply_to(
-        message,
-        f"✅ **{method} Withdrawal Submitted!**\nAmount: **₹{inr_amt:.2f}**\nDestination: `{address}`\nAdmin will process it within 24 hours.",
-        parse_mode="Markdown",
-    )
+    elif flow["step"] == "wd_amount":
+        if "." in text or "," in text or not text.isdigit():
+            bot.reply_to(message, "❌ Decimal/paise values are not allowed. Enter whole rupees only (e.g. `10`).")
+            return
+        inr_amt = int(text)
+        min_inr = int(cfg["min_exchange_coins"] / COIN_TO_INR_RATE)
+        if inr_amt < min_inr:
+            bot.reply_to(message, f"❌ Minimum withdrawal is **₹{min_inr}**.", parse_mode="Markdown")
+            return
+        res = users_col.update_one(
+            {"_id": uid, "approved_inr": {"$gte": float(inr_amt)}},
+            {"$inc": {"approved_inr": -float(inr_amt)}},
+        )
+        address = flow["address"]
+        method = flow["method"]
+        pending_flows.pop(uid, None)
+        if res.modified_count == 0:
+            bot.reply_to(message, "❌ Insufficient approved balance.")
+            return
+        exchanges_col.insert_one({
+            "user_id": uid, "ref_code": user["ref_code"], "name": user["name"],
+            "method": method, "address": address, "inr": float(inr_amt),
+            "status": "payout_pending", "created_at": datetime.utcnow().isoformat(),
+        })
+        notify_admin(f"💸 **Withdrawal Pending**\nUser: `{uid}`\nMethod: **{method}**\nAmount: **₹{inr_amt}**\nAddress: `{address}`")
+        bot.reply_to(message, f"⏳ **Withdrawal Pending!** **₹{inr_amt}** via **{method}** sent to admin.", parse_mode="Markdown")
 
 
-# ================= WEB APP (MINING GATE, ADS & DAILY STREAK) =================
+# ================= WEB APP (MINING GATE, SLOTS & DAILY) =================
 @app.route("/app", methods=["GET"])
 def serve_webapp():
     return send_file("index.html")
@@ -637,16 +644,23 @@ def api_app_state():
     now = time.time()
     slot_id = request.args.get("slot", "slot_1")
     slot = next((s for s in AD_SLOTS if s["id"] == slot_id), AD_SLOTS[0])
+    used, rem, reset_at = get_slot_quota(user, slot["id"], now)
+    next_day = get_next_streak_day(user, now)
     return jsonify({
         "balance": user["balance"],
         "cooldown": cfg["ad_cooldown_seconds"],
         "ad_gap_seconds": AD_GAP_TIMER_SEC,
-        "required_mining_ads": REQUIRED_MINING_ADS,
-        "mining_ads_done": int(user.get("mining_ads_done", 0) or 0) if float(user.get("mining_ads_unlocked_until", 0) or 0) > now else 0,
-        "mining_unlocked": has_valid_mining_ads(user, now),
         "mining_ad_urls": MINING_AD_URLS,
+        "slot_id": slot["id"],
+        "slot_title": slot["title"],
+        "slot_reward": slot["reward"],
         "slot_ad_url": slot["ad_url"],
-        "streak": user.get("streak", 0),
+        "slot_used": used,
+        "slot_remaining": rem,
+        "slot_limit": ADS_PER_SLOT_PER_HOUR,
+        "slot_reset_in": max(0, int(reset_at - now)),
+        "streak_day": next_day,
+        "streak_reward": STREAK_REWARDS[next_day],
         "server_time": now,
     }), 200
 
@@ -665,74 +679,61 @@ def api_app_complete():
     now = time.time()
 
     if mode == "mine_gate":
-        unlock_until = now + MINING_AD_WINDOW_SEC
         users_col.update_one(
             {"_id": uid},
-            {"$set": {"mining_ads_done": REQUIRED_MINING_ADS, "mining_ads_unlocked_until": unlock_until}},
+            {"$set": {"mining_ads_done": REQUIRED_MINING_ADS, "mining_ads_unlocked_until": now + MINING_AD_WINDOW_SEC}},
         )
-        try:
-            bot.send_message(
-                uid,
-                "✅ **Mining Ads Verified!** Go back to **Mining** and tap **Start Mining** (valid for 1 hour).",
-                parse_mode="Markdown",
-            )
-        except Exception:
-            pass
         return jsonify({"ok": True, "message": "Mining unlocked for 1 hour!"}), 200
 
     if mode == "ad":
-        if now - user.get("ad_hour_reset", 0) >= 3600:
-            users_col.update_one({"_id": uid}, {"$set": {"ads_this_hour": 0, "ad_hour_reset": now}})
-            user["ads_this_hour"] = 0
-        if user["ads_this_hour"] >= cfg["max_ads_per_hour"]:
-            return jsonify({"error": "Hourly ad limit reached"}), 400
-
         slot = next((s for s in AD_SLOTS if s["id"] == slot_id), AD_SLOTS[0])
-        reward = slot["reward"]
+        used, rem, reset_at = get_slot_quota(user, slot["id"], now)
+        if rem <= 0:
+            return jsonify({"error": f"Hourly limit reached ({ADS_PER_SLOT_PER_HOUR}/{ADS_PER_SLOT_PER_HOUR})"}), 400
+        new_used = used + 1
+        new_rem = max(0, ADS_PER_SLOT_PER_HOUR - new_used)
         users_col.update_one(
             {"_id": uid},
-            {"$inc": {"balance": reward, "total_earned": reward, "ads_watched_total": 1, "ads_this_hour": 1}, "$set": {"last_ad_time": now}},
+            {
+                "$inc": {"balance": slot["reward"], "total_earned": slot["reward"], "ads_watched_total": 1},
+                "$set": {f"ad_slot_counts.{slot['id']}": new_used, f"ad_slot_resets.{slot['id']}": reset_at},
+            },
         )
         if user.get("referred_by") and not user.get("refer_paid"):
-            ref_id = user["referred_by"]
             rb = cfg["refer_reward"]
             users_col.update_one({"_id": uid}, {"$set": {"refer_paid": True}})
-            users_col.update_one({"_id": ref_id}, {"$inc": {"balance": rb, "total_earned": rb, "refers_count": 1}})
-        try:
-            bot.send_message(uid, f"✅ **Ad Completed!** +{reward} coins credited automatically.", parse_mode="Markdown")
-        except Exception:
-            pass
-        return jsonify({"ok": True, "reward": reward, "message": f"+{reward} coins credited!"}), 200
+            users_col.update_one({"_id": user["referred_by"]}, {"$inc": {"balance": rb, "total_earned": rb, "refers_count": 1}})
+        return jsonify({
+            "ok": True,
+            "reward": slot["reward"],
+            "remaining": new_rem,
+            "limit": ADS_PER_SLOT_PER_HOUR,
+            "message": f"+{slot['reward']} coins credited! ({new_rem}/{ADS_PER_SLOT_PER_HOUR} left)",
+        }), 200
 
     if mode == "daily":
-        if (now - user.get("last_daily_time", 0)) < 86400:
+        if (now - float(user.get("last_daily_time", 0) or 0)) < 86400:
             return jsonify({"error": "Already claimed today"}), 400
-        next_day = 1 if (user.get("last_daily_time", 0) and (now - user["last_daily_time"]) > 172800) else (user.get("streak", 0) % 7) + 1
-        bonus = STREAK_REWARDS[next_day]
+        day_num = get_next_streak_day(user, now)
+        bonus = STREAK_REWARDS[day_num]
         users_col.update_one(
             {"_id": uid},
-            {"$inc": {"balance": bonus, "total_earned": bonus}, "$set": {"last_daily_time": now, "streak": next_day}},
+            {"$inc": {"balance": bonus, "total_earned": bonus}, "$set": {"last_daily_time": now, "streak": day_num}},
         )
-        try:
-            bot.send_message(uid, f"🔥 **Day {next_day}/7 Streak Claimed!** +{bonus} coins added.", parse_mode="Markdown")
-        except Exception:
-            pass
-        return jsonify({"ok": True, "reward": bonus, "message": f"Day {next_day} bonus +{bonus} coins!"}), 200
+        return jsonify({"ok": True, "reward": bonus, "message": f"Day {day_num}/7: +{bonus} coins credited!"}), 200
 
     return jsonify({"error": "Invalid mode"}), 400
 
 
 # ================= FLASK WEBHOOK & ADMIN API =================
 def auth_ok():
-    if not ADMIN_SECRET:
-        return False
     secret = request.args.get("secret") or (request.json or {}).get("secret")
     return secret == ADMIN_SECRET
 
 
 @app.route("/", methods=["GET"])
 def index():
-    return "Bot v5 Running!", 200
+    return "Bot v6 Running!", 200
 
 
 @app.route(f"/{BOT_TOKEN}", methods=["POST"])
@@ -768,14 +769,14 @@ def admin_exchange_action():
             exchanges_col.update_one({"_id": doc["_id"]}, {"$set": {"status": "approved"}})
             users_col.update_one({"_id": doc["user_id"]}, {"$inc": {"pending_inr": -doc["inr"], "approved_inr": doc["inr"]}})
             try:
-                bot.send_message(doc["user_id"], f"✅ **Exchange Approved!**\n**₹{doc['inr']:.2f}** is now unlocked in your Wallet.", parse_mode="Markdown")
+                bot.send_message(doc["user_id"], f"✅ **Exchange Approved!** ₹{doc['inr']:.2f} unlocked in Wallet.", parse_mode="Markdown")
             except Exception:
                 pass
         else:
             exchanges_col.update_one({"_id": doc["_id"]}, {"$set": {"status": "rejected"}})
             users_col.update_one({"_id": doc["user_id"]}, {"$inc": {"pending_inr": -doc["inr"], "balance": doc["coins"]}})
             try:
-                bot.send_message(doc["user_id"], f"❌ Exchange rejected. **{doc['coins']} coins** returned to your wallet.", parse_mode="Markdown")
+                bot.send_message(doc["user_id"], f"❌ Exchange rejected. {doc['coins']} coins refunded.", parse_mode="Markdown")
             except Exception:
                 pass
     elif doc["status"] == "payout_pending":
@@ -783,14 +784,13 @@ def admin_exchange_action():
         exchanges_col.update_one({"_id": doc["_id"]}, {"$set": {"status": status}})
         if status == "payout_rejected":
             users_col.update_one({"_id": doc["user_id"]}, {"$inc": {"approved_inr": doc["inr"]}})
-            msg = f"❌ Payout of ₹{doc['inr']:.2f} rejected & refunded to Wallet."
+            msg = f"❌ Payout of ₹{doc['inr']:.0f} rejected & refunded."
         else:
-            msg = f"🎉 **Payout Sent!** ₹{doc['inr']:.2f} processed via {doc.get('method')}."
+            msg = f"🎉 **Payout Sent!** ₹{doc['inr']:.0f} via {doc.get('method')}."
         try:
             bot.send_message(doc["user_id"], msg, parse_mode="Markdown")
         except Exception:
             pass
-
     return jsonify({"ok": True}), 200
 
 
