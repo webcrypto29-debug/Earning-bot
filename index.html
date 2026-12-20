@@ -78,8 +78,11 @@
     const statusEl = document.getElementById("status");
 
     let state = null;
-    let adIndex = 0;
-    let waitingReturn = false;
+    let activeSessionId = null;
+    let adOpenedAt = 0;
+    let waitingForAdFinish = false;
+    let pendingVerifyCallback = null;
+    let mineAdIndex = 0;
 
     function closeApp() {
       if (tg) tg.close();
@@ -103,18 +106,60 @@
       }, 1000);
     }
 
-    function openExternalAd(url) {
+    async function startAdSession(url, payloadMode, onVerified) {
+      const res = await fetch("/api/app/ad_start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ uid, mode: payloadMode, slot })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        statusEl.style.color = "#f87171";
+        statusEl.textContent = data.error || "Could not start ad session.";
+        return;
+      }
+      activeSessionId = data.session_id;
+      adOpenedAt = Date.now();
+      waitingForAdFinish = true;
+      pendingVerifyCallback = onVerified;
+      statusEl.style.color = "#cbd5e1";
+      statusEl.textContent = `Watch the full ad (at least ${state.min_dwell_seconds || 12}s), then close it to return.`;
+
       if (tg && tg.openLink) tg.openLink(url);
       else window.open(url, "_blank", "noopener,noreferrer");
     }
 
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden || !waitingForAdFinish) return;
+      const elapsedSec = (Date.now() - adOpenedAt) / 1000;
+      const minDwell = state?.min_dwell_seconds || 12;
+      const gap = state?.ad_gap_seconds || 10;
+
+      if (elapsedSec < minDwell) {
+        const need = Math.ceil(minDwell - elapsedSec);
+        statusEl.style.color = "#f87171";
+        statusEl.textContent = `Ad closed too early! Watch at least ${need}s more, then reopen.`;
+        waitingForAdFinish = false;
+        btnEl.disabled = false;
+        return;
+      }
+
+      waitingForAdFinish = false;
+      const cb = pendingVerifyCallback;
+      pendingVerifyCallback = null;
+      statusEl.style.color = "#38bdf8";
+      runTimer(gap, `Verifying Ad (${gap}s)...`, () => {
+        if (cb) cb();
+      });
+    });
+
     async function postComplete(payloadMode, onSuccess) {
       btnEl.disabled = true;
-      statusEl.textContent = "Verifying with server...";
+      statusEl.textContent = "Crediting reward...";
       const res = await fetch("/api/app/complete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ uid, mode: payloadMode, slot })
+        body: JSON.stringify({ uid, mode: payloadMode, slot, session_id: activeSessionId })
       });
       const data = await res.json();
       if (res.ok) {
@@ -123,7 +168,7 @@
         if (onSuccess) onSuccess(data);
       } else {
         statusEl.style.color = "#f87171";
-        statusEl.textContent = data.error || "Error";
+        statusEl.textContent = data.error || "Verification failed.";
         btnEl.textContent = "Back to Bot";
         btnEl.disabled = false;
         btnEl.onclick = closeApp;
@@ -134,27 +179,18 @@
       const urls = state.mining_ad_urls || ["https://example.com/ad1", "https://example.com/ad2"];
       const gap = state.ad_gap_seconds || 10;
       titleEl.textContent = "⛏️ Mining Ad Gate";
-      subEl.textContent = "Complete Ad 1 → 10s timer → Ad 2 to unlock mining";
+      subEl.textContent = `Watch full Ad 1 & Ad 2 (min ${state.min_dwell_seconds || 12}s each) + ${gap}s return timer`;
 
       function showAdStep() {
-        const num = adIndex + 1;
+        const num = mineAdIndex + 1;
         stepEl.textContent = `Required Ad ${num} of 2`;
         timerEl.textContent = `00:${String(gap).padStart(2, "0")}`;
-        btnEl.textContent = `▶️ Open Ad ${num}`;
+        btnEl.textContent = `▶️ Watch Ad ${num}`;
         btnEl.disabled = false;
         btnEl.onclick = () => {
-          waitingReturn = true;
-          openExternalAd(urls[adIndex % urls.length]);
-          statusEl.textContent = "Return after closing ad to start 10s timer...";
-        };
-      }
-
-      document.addEventListener("visibilitychange", () => {
-        if (!document.hidden && waitingReturn && mode === "mine_gate") {
-          waitingReturn = false;
-          runTimer(gap, `Verifying Ad ${adIndex + 1} (10s)`, () => {
-            adIndex += 1;
-            if (adIndex < 2) {
+          startAdSession(urls[mineAdIndex % urls.length], "mine_gate", () => {
+            mineAdIndex += 1;
+            if (mineAdIndex < 2) {
               statusEl.textContent = "Ad 1 verified! Now watch Ad 2.";
               showAdStep();
             } else {
@@ -166,17 +202,16 @@
               });
             }
           });
-        }
-      });
-
+        };
+      }
       showAdStep();
     }
 
     function setupSlotAds() {
-      const cd = state.cooldown || 10;
+      const gap = state.ad_gap_seconds || 10;
       titleEl.textContent = state.slot_title || "Watch Ads";
       badgeEl.textContent = `${state.slot_remaining}/${state.slot_limit} LEFT`;
-      subEl.textContent = `You have ${state.slot_remaining} chances per hour. Each ad gives +${state.slot_reward} coins.`;
+      subEl.textContent = `Watch full ad (min ${state.min_dwell_seconds || 12}s), return for ${gap}s timer, then earn +${state.slot_reward} coins.`;
 
       if (state.slot_remaining <= 0) {
         stepEl.textContent = `Resets in ${state.slot_reset_in}s`;
@@ -188,12 +223,11 @@
       }
 
       stepEl.textContent = `Chance ${state.slot_used + 1} of ${state.slot_limit}`;
-      timerEl.textContent = `00:${String(cd).padStart(2, "0")}`;
+      timerEl.textContent = `00:${String(gap).padStart(2, "0")}`;
       btnEl.textContent = `▶️ Watch Ad (+${state.slot_reward} Coins)`;
       btnEl.disabled = false;
       btnEl.onclick = () => {
-        if (state.slot_ad_url) openExternalAd(state.slot_ad_url);
-        runTimer(cd, "Verifying Ad...", () => {
+        startAdSession(state.slot_ad_url, "ad", () => {
           postComplete("ad", (data) => {
             state.slot_remaining = data.remaining;
             state.slot_used += 1;
@@ -206,9 +240,10 @@
               btnEl.onclick = closeApp;
               setTimeout(closeApp, 1500);
             } else {
-              subEl.textContent = `You have ${state.slot_remaining} chances left this hour.`;
+              subEl.textContent = `${state.slot_remaining} chances left this hour.`;
               stepEl.textContent = `Chance ${state.slot_used + 1} of ${state.slot_limit}`;
               btnEl.textContent = `▶️ Watch Next Ad (+${state.slot_reward} Coins)`;
+              btnEl.className = "ok";
               btnEl.disabled = false;
             }
           });
@@ -219,21 +254,20 @@
     async function init() {
       const res = await fetch(`/api/app/state?uid=${uid}&slot=${encodeURIComponent(slot)}`);
       state = await res.json();
-      const cd = state.cooldown || 10;
+      const gap = state.ad_gap_seconds || 10;
 
       if (mode === "mine_gate") {
         setupMiningGate();
       } else if (mode === "daily") {
         titleEl.textContent = `📅 Claim ${state.streak_reward} Coins`;
         badgeEl.textContent = `DAY ${state.streak_day}/7`;
-        subEl.textContent = `Day ${state.streak_day} reward: +${state.streak_reward} coins (once per day)`;
+        subEl.textContent = `Watch full ad (min ${state.min_dwell_seconds || 12}s) + ${gap}s return timer for Day ${state.streak_day} bonus.`;
         stepEl.textContent = "Tap to watch ad & claim";
-        timerEl.textContent = `00:${String(cd).padStart(2, "0")}`;
+        timerEl.textContent = `00:${String(gap).padStart(2, "0")}`;
         btnEl.textContent = `🎁 Claim ${state.streak_reward} Coins`;
         btnEl.disabled = false;
         btnEl.onclick = () => {
-          if (state.slot_ad_url) openExternalAd(state.slot_ad_url);
-          runTimer(cd, "Crediting Daily Bonus", () => {
+          startAdSession(state.slot_ad_url, "daily", () => {
             postComplete("daily", () => {
               btnEl.textContent = "Back to Bot";
               btnEl.className = "ok";
