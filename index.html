@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Reward Hub</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; padding: 18px; background: #0b1220; color: #f1f5f9; display: flex; align-items: center; justify-content: center; min-height: 100vh; }
+    .card { width: 100%; max-width: 400px; background: #131c31; border: 1px solid #24324f; border-radius: 16px; padding: 20px; text-align: center; box-shadow: 0 10px 30px rgba(0,0,0,0.35); }
+    h2 { margin: 0 0 6px; font-size: 20px; }
+    .sub { color: #94a3b8; font-size: 13px; margin-bottom: 16px; }
+    .timer { font-size: 36px; font-weight: 700; letter-spacing: 2px; color: #38bdf8; margin: 14px 0; font-variant-numeric: tabular-nums; }
+    .bar-wrap { width: 100%; height: 10px; background: #1e293b; border-radius: 99px; overflow: hidden; margin: 12px 0 18px; }
+    .bar { height: 100%; width: 0%; background: linear-gradient(90deg, #38bdf8, #22c55e); transition: width 0.4s linear; }
+    button { width: 100%; padding: 12px; border: 0; border-radius: 10px; font-size: 15px; font-weight: 600; background: #2563eb; color: #fff; cursor: pointer; }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    .status { margin-top: 12px; font-size: 13px; color: #4ade80; min-height: 18px; }
+    .ad-box { background: #0f172a; border: 1px dashed #334155; border-radius: 10px; padding: 18px; margin: 12px 0; font-size: 13px; color: #cbd5e1; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2 id="title">Loading...</h2>
+    <div class="sub" id="subtitle">Syncing with server</div>
+    <div class="ad-box" id="adBox">Sponsored Session Active</div>
+    <div class="timer" id="timer">--:--:--</div>
+    <div class="bar-wrap"><div class="bar" id="bar"></div></div>
+    <button id="actionBtn" disabled>Please wait...</button>
+    <div class="status" id="status"></div>
+  </div>
+
+  <script>
+    const tg = window.Telegram?.WebApp;
+    if (tg) tg.expand();
+
+    const params = new URLSearchParams(window.location.search);
+    const uid = params.get("uid");
+    const mode = params.get("mode") || "ad";
+    const slot = params.get("slot") || "slot_1";
+
+    const titleEl = document.getElementById("title");
+    const subEl = document.getElementById("subtitle");
+    const timerEl = document.getElementById("timer");
+    const barEl = document.getElementById("bar");
+    const btnEl = document.getElementById("actionBtn");
+    const statusEl = document.getElementById("status");
+    const adBox = document.getElementById("adBox");
+
+    function fmt(sec) {
+      sec = Math.max(0, Math.floor(sec));
+      const h = String(Math.floor(sec / 3600)).padStart(2, "0");
+      const m = String(Math.floor((sec % 3600) / 60)).padStart(2, "0");
+      const s = String(sec % 60).padStart(2, "0");
+      return `${h}:${m}:${s}`;
+    }
+
+    async function complete(actionMode) {
+      btnEl.disabled = true;
+      statusEl.textContent = "Crediting automatically...";
+      const res = await fetch("/api/app/complete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ uid, mode: actionMode, slot })
+      });
+      const data = await res.json();
+      if (res.ok) {
+        statusEl.textContent = data.message || "Done!";
+        btnEl.textContent = "Close Window";
+        btnEl.disabled = false;
+        btnEl.onclick = () => tg ? tg.close() : window.close();
+      } else {
+        statusEl.style.color = "#f87171";
+        statusEl.textContent = data.error || "Error";
+      }
+    }
+
+    function runAdCountdown(seconds, onDone) {
+      let left = seconds;
+      timerEl.textContent = `00:00:${String(left).padStart(2, "0")}`;
+      barEl.style.width = "0%";
+      const iv = setInterval(() => {
+        left -= 1;
+        timerEl.textContent = `00:00:${String(Math.max(0, left)).padStart(2, "0")}`;
+        barEl.style.width = `${((seconds - left) / seconds) * 100}%`;
+        if (left <= 0) {
+          clearInterval(iv);
+          onDone();
+        }
+      }, 1000);
+    }
+
+    async function init() {
+      const res = await fetch(`/api/app/state?uid=${uid}`);
+      const st = await res.json();
+      const cd = st.cooldown || 10;
+
+      if (mode === "mine") {
+        titleEl.textContent = "⛏️ Mining Rig";
+        if (st.mining_active) {
+          let left = Math.floor(st.mining_ends_at - st.server_time);
+          subEl.textContent = `Cycle reward: +${st.mining_reward} coins`;
+          adBox.textContent = "Live 1-Hour Hashrate Running";
+          if (left <= 0) {
+            timerEl.textContent = "00:00:00";
+            barEl.style.width = "100%";
+            complete("mine_claim");
+          } else {
+            btnEl.textContent = "Mining in progress...";
+            const total = 3600;
+            const iv = setInterval(() => {
+              left -= 1;
+              timerEl.textContent = fmt(left);
+              barEl.style.width = `${Math.min(100, ((total - left) / total) * 100)}%`;
+              if (left <= 0) {
+                clearInterval(iv);
+                complete("mine_claim");
+              }
+            }, 1000);
+          }
+        } else {
+          subEl.textContent = "Watch short ad to start your 1-hour rig";
+          runAdCountdown(cd, () => complete("mine_start"));
+        }
+      } else if (mode === "daily") {
+        titleEl.textContent = "📅 Daily Streak";
+        subEl.textContent = `Day ${st.streak + 1}/7 bonus unlocks automatically`;
+        runAdCountdown(cd, () => complete("daily"));
+      } else {
+        titleEl.textContent = "📺 Video Reward";
+        subEl.textContent = "Stay on screen — coins credit automatically";
+        runAdCountdown(cd, () => complete("ad"));
+      }
+    }
+
+    init();
+  </script>
+</body>
+</html>
