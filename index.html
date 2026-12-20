@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Reward Hub</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script src="//libtl.com/sdk.js" data-zone="12534890" data-sdk="show_12534890"></script>
   <style>
     * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
     body {
@@ -60,6 +61,7 @@
   </div>
 
   <script>
+    const API_BASE = "https://earning-bot-0xv1.onrender.com";
     const tg = window.Telegram?.WebApp;
     if (tg) tg.expand();
 
@@ -67,6 +69,8 @@
     const uid = params.get("uid");
     const mode = params.get("mode") || "ad";
     const slot = params.get("slot") || "slot_1";
+    const exp = params.get("exp") || "";
+    const sig = params.get("sig") || "";
 
     const badgeEl = document.getElementById("badge");
     const titleEl = document.getElementById("title");
@@ -83,6 +87,17 @@
     let waitingForAdFinish = false;
     let pendingVerifyCallback = null;
     let mineAdIndex = 0;
+    let timerInterval = null;
+
+    function authQuery() {
+      return new URLSearchParams({
+        uid: uid || "",
+        mode,
+        slot,
+        exp,
+        sig,
+      }).toString();
+    }
 
     function closeApp() {
       if (tg) tg.close();
@@ -90,27 +105,29 @@
     }
 
     function runTimer(seconds, label, onDone) {
+      if (timerInterval) clearInterval(timerInterval);
       btnEl.disabled = true;
       let left = seconds;
       stepEl.textContent = label;
       timerEl.textContent = `00:${String(left).padStart(2, "0")}`;
       barEl.style.width = "0%";
-      const iv = setInterval(() => {
+      timerInterval = setInterval(() => {
         left -= 1;
         timerEl.textContent = `00:${String(Math.max(0, left)).padStart(2, "0")}`;
         barEl.style.width = `${((seconds - left) / seconds) * 100}%`;
         if (left <= 0) {
-          clearInterval(iv);
+          clearInterval(timerInterval);
+          timerInterval = null;
           onDone();
         }
       }, 1000);
     }
 
     async function startAdSession(url, payloadMode, onVerified) {
-      const res = await fetch("/api/app/ad_start", {
+      const res = await fetch(`${API_BASE}/api/app/ad_start`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ uid, mode: payloadMode, slot })
+        body: JSON.stringify({ uid, mode: payloadMode, slot, exp, sig })
       });
       const data = await res.json();
       if (!res.ok) {
@@ -120,6 +137,27 @@
       }
       activeSessionId = data.session_id;
       adOpenedAt = Date.now();
+
+      // Monetag rewarded interstitial ONLY on slot_1 and daily streak
+      const useMonetag = payloadMode === "daily" || (payloadMode === "ad" && slot === "slot_1");
+      if (useMonetag && typeof window.show_12534890 === "function") {
+        btnEl.disabled = true;
+        statusEl.style.color = "#cbd5e1";
+        statusEl.textContent = "Watching rewarded ad...";
+        window.show_12534890().then(() => {
+          const gap = state?.ad_gap_seconds || 10;
+          statusEl.style.color = "#38bdf8";
+          runTimer(gap, `Verifying Ad (${gap}s)...`, () => {
+            if (onVerified) onVerified();
+          });
+        }).catch(() => {
+          statusEl.style.color = "#f87171";
+          statusEl.textContent = "Ad was closed or failed. Try again.";
+          btnEl.disabled = false;
+        });
+        return;
+      }
+
       waitingForAdFinish = true;
       pendingVerifyCallback = onVerified;
       statusEl.style.color = "#cbd5e1";
@@ -156,10 +194,10 @@
     async function postComplete(payloadMode, onSuccess) {
       btnEl.disabled = true;
       statusEl.textContent = "Crediting reward...";
-      const res = await fetch("/api/app/complete", {
+      const res = await fetch(`${API_BASE}/api/app/complete`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ uid, mode: payloadMode, slot, session_id: activeSessionId })
+        body: JSON.stringify({ uid, mode: payloadMode, slot, exp, sig, session_id: activeSessionId })
       });
       const data = await res.json();
       if (res.ok) {
@@ -176,16 +214,47 @@
     }
 
     function setupMiningGate() {
+      if (state.mining_ads_enabled === false) {
+        titleEl.textContent = "Mining Ads Disabled";
+        badgeEl.textContent = "ADS OFF";
+        subEl.textContent = "Admin has disabled mining ads. Unlock mining directly.";
+        stepEl.textContent = "Ready to unlock";
+        timerEl.textContent = "00:00";
+        btnEl.textContent = "Unlock Mining";
+        btnEl.disabled = false;
+        btnEl.onclick = async () => {
+          const res = await fetch(`${API_BASE}/api/app/ad_start`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ uid, mode: "mine_gate", slot, exp, sig })
+          });
+          const data = await res.json();
+          if (!res.ok) {
+            statusEl.style.color = "#f87171";
+            statusEl.textContent = data.error || "Could not start session.";
+            return;
+          }
+          activeSessionId = data.session_id;
+          postComplete("mine_gate", () => {
+            btnEl.textContent = "Back to Bot";
+            btnEl.className = "ok";
+            btnEl.disabled = false;
+            btnEl.onclick = closeApp;
+          });
+        };
+        return;
+      }
+
       const urls = state.mining_ad_urls || ["https://example.com/ad1", "https://example.com/ad2"];
       const gap = state.ad_gap_seconds || 10;
-      titleEl.textContent = "⛏️ Mining Ad Gate";
+      titleEl.textContent = "Mining Ad Gate";
       subEl.textContent = `Watch full Ad 1 & Ad 2 (min ${state.min_dwell_seconds || 12}s each) + ${gap}s return timer`;
 
       function showAdStep() {
         const num = mineAdIndex + 1;
         stepEl.textContent = `Required Ad ${num} of 2`;
         timerEl.textContent = `00:${String(gap).padStart(2, "0")}`;
-        btnEl.textContent = `▶️ Watch Ad ${num}`;
+        btnEl.textContent = `Watch Ad ${num}`;
         btnEl.disabled = false;
         btnEl.onclick = () => {
           startAdSession(urls[mineAdIndex % urls.length], "mine_gate", () => {
@@ -224,7 +293,7 @@
 
       stepEl.textContent = `Chance ${state.slot_used + 1} of ${state.slot_limit}`;
       timerEl.textContent = `00:${String(gap).padStart(2, "0")}`;
-      btnEl.textContent = `▶️ Watch Ad (+${state.slot_reward} Coins)`;
+      btnEl.textContent = `Watch Ad (+${state.slot_reward} Coins)`;
       btnEl.disabled = false;
       btnEl.onclick = () => {
         startAdSession(state.slot_ad_url, "ad", () => {
@@ -242,7 +311,7 @@
             } else {
               subEl.textContent = `${state.slot_remaining} chances left this hour.`;
               stepEl.textContent = `Chance ${state.slot_used + 1} of ${state.slot_limit}`;
-              btnEl.textContent = `▶️ Watch Next Ad (+${state.slot_reward} Coins)`;
+              btnEl.textContent = `Watch Next Ad (+${state.slot_reward} Coins)`;
               btnEl.className = "ok";
               btnEl.disabled = false;
             }
@@ -252,22 +321,22 @@
     }
 
     async function init() {
-      const res = await fetch(`/api/app/state?uid=${uid}&slot=${encodeURIComponent(slot)}`);
+      const res = await fetch(`${API_BASE}/api/app/state?${authQuery()}`);
       state = await res.json();
       const gap = state.ad_gap_seconds || 10;
 
       if (mode === "mine_gate") {
         setupMiningGate();
       } else if (mode === "daily") {
-        titleEl.textContent = `📅 Claim ${state.streak_reward} Coins`;
+        titleEl.textContent = `Claim ${state.streak_reward} Coins`;
         badgeEl.textContent = `DAY ${state.streak_day}/7`;
         subEl.textContent = `Watch full ad (min ${state.min_dwell_seconds || 12}s) + ${gap}s return timer for Day ${state.streak_day} bonus.`;
         stepEl.textContent = "Tap to watch ad & claim";
         timerEl.textContent = `00:${String(gap).padStart(2, "0")}`;
-        btnEl.textContent = `🎁 Claim ${state.streak_reward} Coins`;
+        btnEl.textContent = `Claim ${state.streak_reward} Coins`;
         btnEl.disabled = false;
         btnEl.onclick = () => {
-          startAdSession(state.slot_ad_url, "daily", () => {
+          startAdSession(state.daily_ad_url || state.slot_ad_url, "daily", () => {
             postComplete("daily", () => {
               btnEl.textContent = "Back to Bot";
               btnEl.className = "ok";
